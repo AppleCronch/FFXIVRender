@@ -23,3 +23,23 @@ __pycache__/
 XIVRender.ini
 .env
 .env.*
+
+# Task tracking / code index (local tooling)
+/.beads/
+/.codegraph/
+
+# Editor / IDE / agent tooling
+/.vs/
+/.vscode/
+/.idea/
+/.claude/
+/.codex/
+/.agents/
+CLAUDE.md
+AGENTS.md
+repo-map.md
+
+# OS junk
+.DS_Store
+Thumbs.db
+desktop.ini
