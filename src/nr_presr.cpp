@@ -45,6 +45,15 @@ bool PreSr::Generate(ID3D11Device *d, Pipeline &pipeline, const FrameInput &inpu
     if(pipeline.Status().failed && cfg==settings) {
         pipeline.Service(true); Reset(); error=pipeline.Status().message; return false;
     }
+    if (cfg.pause_on_focus_loss && !focused) {
+        // Paused: record pause state without the full-resolution copies below.
+        pipeline.BeginAsync(input, cfg, focused);
+        history = false;
+        cadence_remaining = 0;
+        previous_frame = input.frame_id;
+        error = pipeline.Status().message;
+        return false;
+    }
     auto f = input.images;
     D3D11_TEXTURE2D_DESC source{}; f.color->GetDesc(&source);
     if (!f.output_width || !f.output_height || source.SampleDesc.Count != 1 || source.ArraySize != 1 ||
