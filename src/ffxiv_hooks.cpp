@@ -95,9 +95,15 @@ template <class T> bool write_value(std::uintptr_t at, const T &value) {
                               &written) &&
            written == sizeof(value);
 }
-bool settings(State &s, std::uintptr_t &address, std::array<unsigned char, 0x7c> &bytes) {
-    return read(s.base + s.addresses.settings_global, address) && read(address, bytes.data(), bytes.size()) &&
-           bytes[0x54] == 2;
+// Large enough for every verified layout; settings() reads only the layout's own size.
+using SettingsBytes = std::array<unsigned char, 0x80>;
+bool settings(State &s, std::uintptr_t &address, SettingsBytes &bytes) {
+    // Field offsets come from the verified native layout (ffxiv_signatures.cpp); only that
+    // layout's settings size is read, so the 7.x client reads exactly what it always did.
+    const auto &a = s.addresses;
+    return a.settings_size && a.settings_size <= bytes.size() && a.settings_mode < a.settings_size &&
+           read(s.base + a.settings_global, address) && read(address, bytes.data(), a.settings_size) &&
+           bytes[a.settings_mode] == 2;
 }
 struct FrontendState {
     unsigned char connected = 0, padding = 0;
@@ -106,9 +112,12 @@ struct FrontendState {
 bool frontend(State &s, FrontendState &out) {
     if (!s.addresses.game_main)
         return false;
-    const auto at = s.base + s.addresses.game_main;
-    return read(at + 0x40fe, out.connected) && read(at + 0x4100, out.load) && read(at + 0x4104, out.next) &&
-           read(at + 0x4108, out.current) &&
+    if (!s.addresses.game_main_load_state)
+        return false;
+    // connected, load, next and current keep their spacing around the load state in every verified layout.
+    const auto at = s.base + s.addresses.game_main + s.addresses.game_main_load_state;
+    return read(at - 2, out.connected) && read(at, out.load) && read(at + 4, out.next) &&
+           read(at + 8, out.current) &&
            // Native AgentLobby's ready transition sets state 4. The public
            // GameMain layout documents only zone states 1/2/3; state 4 is still
            // frontend when disconnected and both territory IDs are zero.
@@ -121,8 +130,8 @@ void release_menu_frame(State &s) {
         std::uintptr_t config = 0;
         unsigned char gate = 0;
         if (read(s.base + s.addresses.settings_global, config) && config == s.menu_config &&
-            read(config + 0x45, gate) && gate == 1)
-            write_value(config + 0x45, static_cast<unsigned char>(0));
+            read(config + s.addresses.settings_scale_gate, gate) && gate == 1)
+            write_value(config + s.addresses.settings_scale_gate, static_cast<unsigned char>(0));
     }
     s.menu_gate_owned = false;
     s.menu_config = 0;
@@ -131,11 +140,11 @@ void begin_menu_frame(State &s) {
     std::lock_guard lock(s.menu_mutex);
     const auto requested = settings_snapshot();
     std::uintptr_t config = 0;
-    std::array<unsigned char, 0x7c> bytes{};
+    SettingsBytes bytes{};
     FrontendState scene;
     const bool needs_native_scene = fixed_dlss_resolution(requested.dlss);
     const bool active = s.active.load(std::memory_order_acquire) && native_dlss::active() &&
-                        needs_native_scene && settings(s, config, bytes) && bytes[0x45] <= 1 &&
+                        needs_native_scene && settings(s, config, bytes) && bytes[s.addresses.settings_scale_gate] <= 1 &&
                         frontend(s, scene);
     if (s.menu_gate_owned && (!active || config != s.menu_config))
         release_menu_frame(s);
@@ -145,13 +154,13 @@ void begin_menu_frame(State &s) {
         s.menu_load_state = scene.load;
         log_message(std::string("Frontend DLSS scaling ") +
                     (lobby_stage_changed ? "lobby stage changed" : (active ? "entered" : "left")) +
-                    "; native gate=" + std::to_string(bytes[0x45]) + ", connected=" +
+                    "; native gate=" + std::to_string(bytes[s.addresses.settings_scale_gate]) + ", connected=" +
                     std::to_string(scene.connected) + ", load state=" + std::to_string(scene.load) +
                     ", next territory=" + std::to_string(scene.next) +
                     ", current territory=" + std::to_string(scene.current));
         // Reapply at lobby readiness and login/logout: native transitions may
         // recreate the graphics context or restore a native quality selector.
-        if (requested.dlss.enabled && native_dlss::active() && config && bytes[0x54] == 2)
+        if (requested.dlss.enabled && native_dlss::active() && config && bytes[s.addresses.settings_mode] == 2)
             request_feature_refresh();
     }
     if (!active)
@@ -159,7 +168,7 @@ void begin_menu_frame(State &s) {
     // Keep the same policy visible to sizing, native feature creation and
     // postprocessing. A query-only override would disagree with later stages.
     // Main Present restores it before the next frame's event/cinematic policy.
-    if (bytes[0x45] == 0 && write_value(config + 0x45, static_cast<unsigned char>(1))) {
+    if (bytes[s.addresses.settings_scale_gate] == 0 && write_value(config + s.addresses.settings_scale_gate, static_cast<unsigned char>(1))) {
         s.menu_gate_owned = true;
         s.menu_config = config;
     }
@@ -201,9 +210,9 @@ std::uintptr_t observe_query(const unsigned *display, unsigned *optimal, unsigne
     if (!fixed_dlss_resolution(requested.dlss) || !native_dlss::active())
         return result;
     std::uintptr_t config = 0;
-    std::array<unsigned char, 0x7c> config_bytes{};
+    SettingsBytes config_bytes{};
     if (!settings(s, config, config_bytes) ||
-        (!config_bytes[0x45] && requested.dlss.quality != DlssQuality::Dlaa))
+        (!config_bytes[s.addresses.settings_scale_gate] && requested.dlss.quality != DlssQuality::Dlaa))
         return result;
     std::array<unsigned, 2> output{};
     if (!read(reinterpret_cast<std::uintptr_t>(display), output) || !output[0] || !output[1] ||
@@ -229,7 +238,7 @@ std::uintptr_t observe_query(const unsigned *display, unsigned *optimal, unsigne
         read(opt, actual);
         log_message("Size query request#" + std::to_string(trace_epoch()) +
                     ": quality=" + quality_name(requested.dlss.quality) + ", native_selector=" +
-                    std::to_string(config_bytes[0x55]) + ", output=" + std::to_string(output[0]) + "x" +
+                    std::to_string(config_bytes[s.addresses.settings_selector]) + ", output=" + std::to_string(output[0]) + "x" +
                     std::to_string(output[1]) + ", original_optimal=" + std::to_string(old_optimal[0]) + "x" +
                     std::to_string(old_optimal[1]) + ", wanted=" + std::to_string(wanted[0]) + "x" +
                     std::to_string(wanted[1]) + ", returned=" + std::to_string(actual[0]) + "x" +
@@ -263,10 +272,10 @@ void process_request(State &s, std::uintptr_t renderer) {
         return;
     }
     std::uintptr_t config = 0, manager = 0, context = 0, device = 0, callbacks = 0;
-    std::array<unsigned char, 0x7c> bytes{};
+    SettingsBytes bytes{};
     unsigned char flags = 0;
     if (!settings(s, config, bytes) ||
-        (fixed_dlss_resolution(requested.dlss) && !bytes[0x45] && requested.dlss.quality != DlssQuality::Dlaa) ||
+        (fixed_dlss_resolution(requested.dlss) && !bytes[s.addresses.settings_scale_gate] && requested.dlss.quality != DlssQuality::Dlaa) ||
         !read(s.base + s.addresses.render_manager_global, manager) || !read(manager + 0x4220, context) ||
         !read(context + 0x181, flags) || !(flags & 1) || (flags & 0x30) ||
         !read(s.base + s.addresses.device_global, device) || !read(device + 0x30, callbacks) || !callbacks) {
@@ -275,8 +284,8 @@ void process_request(State &s, std::uintptr_t renderer) {
             std::ostringstream line;
             line << "Native request#" << trace_epoch()
                  << " waiting: quality=" << quality_name(requested.dlss.quality)
-                 << " model=" << model_name(requested.dlss.model_preset) << " mode=" << unsigned(bytes[0x54])
-                 << " selector=" << unsigned(bytes[0x55]) << " native_scale_gate=" << unsigned(bytes[0x45])
+                 << " model=" << model_name(requested.dlss.model_preset) << " mode=" << unsigned(bytes[s.addresses.settings_mode])
+                 << " selector=" << unsigned(bytes[s.addresses.settings_selector]) << " native_scale_gate=" << unsigned(bytes[s.addresses.settings_scale_gate])
                  << " context_flags=" << unsigned(flags) << " config=" << reinterpret_cast<void *>(config)
                  << " context=" << reinterpret_cast<void *>(context)
                  << " callbacks=" << reinterpret_cast<void *>(callbacks);
@@ -286,20 +295,20 @@ void process_request(State &s, std::uintptr_t renderer) {
     }
     if (s.original_settings != config) {
         s.original_settings = config;
-        s.original_selector = bytes[0x55];
+        s.original_selector = bytes[s.addresses.settings_selector];
         s.selector_owned = false;
     }
     const auto next = static_cast<unsigned char>(static_cast<unsigned>(requested.dlss.quality) + 1);
     if (fixed_dlss_resolution(requested.dlss)) {
         // Each new ownership period starts from the latest native selection.
         if (!s.selector_owned)
-            s.original_selector = bytes[0x55];
-        if (next < 1 || next > 6 || !write_value(config + 0x55, next))
+            s.original_selector = bytes[s.addresses.settings_selector];
+        if (next < 1 || next > 6 || !write_value(config + s.addresses.settings_selector, next))
             return;
         s.owned_selector = next;
         s.selector_owned = true;
     } else if (s.selector_owned) {
-        if (bytes[0x55] == s.owned_selector && !write_value(config + 0x55, s.original_selector))
+        if (bytes[s.addresses.settings_selector] == s.owned_selector && !write_value(config + s.addresses.settings_selector, s.original_selector))
             return;
         s.selector_owned = false;
     }
@@ -457,14 +466,14 @@ std::uintptr_t generate(std::uintptr_t opaque, float *x, float *y, unsigned fram
         !x || !y || !fixed_dlss_resolution(settings_snapshot().dlss))
         return s.generator(opaque, x, y, frame, phases);
     std::uintptr_t config = 0, renderer = 0, device = 0;
-    std::array<unsigned char, 0x7c> bytes{};
+    SettingsBytes bytes{};
     std::array<unsigned short, 3> native{};
     if (!settings(s, config, bytes) || !read(s.base + s.addresses.renderer_global, renderer) ||
-        !read(renderer + 0x700, native) || !native[2])
+        !read(renderer + s.addresses.renderer_native_size, native) || !native[2])
         return s.generator(opaque, x, y, frame, phases);
     float scaling = 0, amount = 0;
-    std::memcpy(&scaling, bytes.data() + 0x4c, 4);
-    std::memcpy(&amount, bytes.data() + 0x78, 4);
+    std::memcpy(&scaling, bytes.data() + s.addresses.settings_jitter_scale, 4);
+    std::memcpy(&amount, bytes.data() + s.addresses.settings_jitter_amount, 4);
     const auto relative_scale = (float(native[0]) / native[2]) * scaling;
     const auto strength = (amount - .001f) * relative_scale * relative_scale + .001f;
     if (!std::isfinite(strength) || strength < .125f || strength > 4)
@@ -689,7 +698,11 @@ bool addresses_equal(const Addresses &a, const Addresses &b) {
            a.jitter_packet_return == b.jitter_packet_return && a.halton_generator == b.halton_generator &&
            a.halton_camera_return == b.halton_camera_return && a.simulation_tick == b.simulation_tick &&
            a.framework_vtable == b.framework_vtable && a.framework_global == b.framework_global &&
-           a.framework_instance_reference == b.framework_instance_reference;
+           a.framework_instance_reference == b.framework_instance_reference &&
+           a.settings_mode == b.settings_mode && a.settings_scale_gate == b.settings_scale_gate &&
+           a.settings_selector == b.settings_selector && a.settings_jitter_scale == b.settings_jitter_scale &&
+           a.settings_jitter_amount == b.settings_jitter_amount && a.settings_size == b.settings_size &&
+           a.renderer_native_size == b.renderer_native_size && a.game_main_load_state == b.game_main_load_state;
 }
 bool verify_live(const ImageView &file, std::uintptr_t base, std::uint32_t rva, std::size_t length) {
     const auto expected = file.read(rva, length);

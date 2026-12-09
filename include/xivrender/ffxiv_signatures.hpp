@@ -43,10 +43,16 @@ struct Addresses {
                   camera_update = 0;
     std::uint32_t preview_accessor = 0, simulation_tick = 0, framework_vtable = 0;
     std::uint32_t framework_global = 0, framework_instance_reference = 0;
+    // Native field offsets, decoded from the matched code and accepted only when every one
+    // equals a single verified layout (native_layouts in ffxiv_signatures.cpp).
+    std::uint32_t settings_mode = 0, settings_scale_gate = 0, settings_selector = 0;
+    std::uint32_t settings_jitter_scale = 0, settings_jitter_amount = 0, settings_size = 0;
+    std::uint32_t renderer_native_size = 0, game_main_load_state = 0;
 };
 struct Report {
     bool valid_pe = false, quality = false, jitter = false, previews = false, supported = false;
     Addresses addresses;
+    std::string layout; // verified native layout name, empty when none matched
     std::vector<std::string> evidence;
     std::vector<std::string> errors;
 };

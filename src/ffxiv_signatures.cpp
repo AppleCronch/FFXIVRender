@@ -93,6 +93,28 @@ std::uint32_t root(const ImageView &image, FunctionRange entry) {
     }
     return 0;
 }
+// Native field offsets per verified build. Each value was read from the game's own code by
+// diffing the matched functions between builds; a build is accepted only when every offset
+// decoded from its code equals one row. Anything else keeps all native hooks disabled.
+struct NativeLayout {
+    const char *name;
+    std::uint8_t mode, menu_gate, scale_gate, selector, jitter_scale, jitter_amount;
+    std::uint32_t renderer_native_size, game_main_load_state;
+};
+constexpr std::array<NativeLayout, 2> native_layouts{{
+    {"7.x live client", 0x54, 0x44, 0x45, 0x55, 0x4c, 0x78, 0x700, 0x4100},
+    // FINAL FANTASY XIV: Evercold benchmark, ffxiv_dx11.exe PE timestamp 2026-11-25.
+    {"8.0 Evercold benchmark", 0x58, 0x47, 0x48, 0x59, 0x50, 0x7c, 0x710, 0x4ad0},
+}};
+std::uint8_t byte_at(const ImageView &image, std::uint32_t at) {
+    const auto data = image.read(at, 1);
+    return data.size() == 1 ? data[0] : 0;
+}
+std::uint32_t dword_at(const ImageView &image, std::uint32_t at) {
+    std::uint32_t value = 0;
+    load(image.read(at, 4), 0, value);
+    return value;
+}
 bool boundary(const std::vector<FunctionRange> &entries, std::uint32_t rva) {
     return std::any_of(entries.begin(), entries.end(), [&](const auto &e) { return e.begin == rva; });
 }
@@ -275,19 +297,21 @@ Report inspect_executable(std::span<const std::uint8_t> file) {
     const auto entries = image.functions();
     // Provenance: installed FFXIV 2026-10-20, verified again 2026-10-24:
     // SHA256 46a52ab1dbe80b9a8d6c4d4531bf66693904200c5135facacd053ef28a5de14a.
+    // 8.0 Evercold benchmark (PE 2026-11-25) added 2026-12-07; field offsets are wildcarded
+    // in the patterns, decoded, and checked against native_layouts.
     // Displacements are wildcarded and decoded; RVAs below are never constants.
     const auto settings = unique(image,
-                                 "4C 8B 05 ?? ?? ?? ?? 45 33 E4 41 80 78 54 02 74 06 45 38 60 44 74 71 45 38 "
-                                 "60 45 74 6B 41 0F B6 40 55 83 F8 06",
+                                 "4C 8B 05 ?? ?? ?? ?? 45 33 E4 41 80 78 ?? 02 74 06 45 38 60 ?? 74 71 45 38 "
+                                 "60 ?? 74 6B 41 0F B6 40 ?? 83 F8 06",
                                  "native settings selector", out);
     const auto query =
         unique(image,
                "48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 41 56 48 83 EC 20 48 8B 05 ?? ?? ?? ?? 49 8B F9 "
-               "49 8B F0 4C 8B F2 48 8B 98 20 42 00 00 48 85 DB 74 41 48 8B 05 ?? ?? ?? ?? 80 78 54 02",
+               "49 8B F0 4C 8B F2 48 8B 98 20 42 00 00 48 85 DB 74 41 48 8B 05 ?? ?? ?? ?? 80 78 ?? 02",
                "native size query", out);
     const auto update = unique(image,
                                "4C 8B DC 57 48 81 EC D0 00 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 44 24 "
-                               "60 F3 0F 10 81 10 07 00 00 0F 57 D2",
+                               "60 F3 0F 10 81 ?? ?? 00 00 0F 57 D2",
                                "renderer update", out);
     const auto dispatch = unique(image,
                                  "48 89 5C 24 10 48 89 6C 24 18 48 89 74 24 20 57 48 83 EC 20 48 8D 59 08 48 "
@@ -304,15 +328,6 @@ Report inspect_executable(std::span<const std::uint8_t> file) {
         unique(image, "48 8D 0D ?? ?? ?? ?? 0F 28 F2 48 89 44 24 ??", "GameMain frontend state", out);
     const auto frontend_state =
         unique(image, "8B 05 ?? ?? ?? ?? 41 8B E8 83 C0 FE", "GameMain territory state reference", out);
-    if (frontend && frontend_state) {
-        const auto instance = relative(image, *frontend, 3, 7);
-        const auto load_state = relative(image, *frontend_state, 2, 6);
-        if (instance && image.writable(*instance, 0x4170) && load_state == *instance + 0x4100) {
-            a.game_main = *instance;
-            a.frontend_reference = *frontend;
-            a.frontend_state_reference = *frontend_state;
-        }
-    }
     const auto accessor =
         unique(image, "48 8B 05 ?? ?? ?? ?? 8B CA 48 8B 84 C8 C8 02 00 00 C3", "CharaView accessor", out);
     const auto packet =
@@ -320,10 +335,43 @@ Report inspect_executable(std::span<const std::uint8_t> file) {
     const auto camera_call =
         unique(image, "E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 4C 8D 45 D0 48 8B 03 48 8D 57 50 48 89 44 24 38",
                "raster Halton call", out);
+    const NativeLayout *layout = nullptr;
     if (settings) {
+        const auto mode = byte_at(image, *settings + 13), menu = byte_at(image, *settings + 20),
+                   gate = byte_at(image, *settings + 26), selector = byte_at(image, *settings + 33);
+        for (const auto &candidate : native_layouts)
+            if (candidate.mode == mode && candidate.menu_gate == menu && candidate.scale_gate == gate &&
+                candidate.selector == selector)
+                layout = &candidate;
+        if (!layout)
+            out.errors.push_back("native settings layout mode=" + hex(mode) + " gate=" + hex(gate) +
+                                 " selector=" + hex(selector) + " is not a verified layout");
+    }
+    if (settings && layout) {
         const auto global = relative(image, *settings, 3, 7);
-        if (global && image.writable(*global))
+        if (global && image.writable(*global)) {
             a.settings_global = *global;
+            a.settings_mode = layout->mode;
+            a.settings_scale_gate = layout->scale_gate;
+            a.settings_selector = layout->selector;
+            a.settings_jitter_scale = layout->jitter_scale;
+            a.settings_jitter_amount = layout->jitter_amount;
+            a.settings_size = std::uint32_t(layout->jitter_amount) + 4;
+            a.renderer_native_size = layout->renderer_native_size;
+            out.layout = layout->name;
+            out.evidence.push_back(std::string("native layout: ") + layout->name);
+        }
+    }
+    if (frontend && frontend_state && layout) {
+        const auto instance = relative(image, *frontend, 3, 7);
+        const auto load_state = relative(image, *frontend_state, 2, 6);
+        if (instance && image.writable(*instance, layout->game_main_load_state + 0x70) &&
+            load_state == *instance + layout->game_main_load_state) {
+            a.game_main = *instance;
+            a.game_main_load_state = layout->game_main_load_state;
+            a.frontend_reference = *frontend;
+            a.frontend_state_reference = *frontend_state;
+        }
     }
     if (settings && descriptor) {
         std::uint32_t selector_root = 0, descriptor_root = 0;
@@ -351,12 +399,14 @@ Report inspect_executable(std::span<const std::uint8_t> file) {
         const auto global = relative(image, *query + 21, 3, 7);
         const auto settings_again = relative(image, *query + 49, 3, 7);
         if (global && image.writable(*global) && a.settings_global && settings_again == a.settings_global &&
-            boundary(entries, *query)) {
+            byte_at(image, *query + 58) == a.settings_mode && boundary(entries, *query)) {
             a.query_size = *query;
             a.render_manager_global = *global;
         }
     }
+    // The renderer update reads the field 0x10 past the native size block in every verified layout.
     if (update && dispatch && boundary(entries, *update) && boundary(entries, *dispatch) &&
+        a.renderer_native_size && dword_at(image, *update + 30) == a.renderer_native_size + 0x10 &&
         root_calls(image, entries, *update, *dispatch)) {
         auto bytes = image.read(*update, 128);
         const auto device = find_pattern(bytes, "4C 8B 35 ?? ?? ?? ?? 41 0F 29 73 D8");
@@ -389,8 +439,24 @@ Report inspect_executable(std::span<const std::uint8_t> file) {
                     const auto start = root(image, e);
                     if (start && body(image, start, "40 55 57 48 8D AC 24 68 FE FF FF") &&
                         relative(image, start + 52, 3, 7) == a.settings_global &&
-                        body(image, start + 52, "48 8B 05 ?? ?? ?? ?? 32 D2 44 0F B6 40 54 41 80 F8 02")) {
-                        a.camera_update = start;
+                        body(image, start + 52, "48 8B 05 ?? ?? ?? ?? 32 D2 44 0F B6 40 ?? 41 80 F8 02") &&
+                        byte_at(image, start + 52 + 13) == a.settings_mode) {
+                        // The jitter strength inputs hooks mirror: renderer native size and the
+                        // settings scale/amount, decoded and required to equal the layout.
+                        const auto jitter = find_pattern(
+                            image.read(start, 0x400),
+                            "0F B7 81 ?? ?? 00 00 66 0F 6E C8 0F B7 81 ?? ?? 00 00 48 8B 8F 78 02 00 00 0F 5B C9 "
+                            "66 0F 6E C0 48 8B 05 ?? ?? ?? ?? 0F 5B C0 F3 0F 10 50 ?? F3 0F 5C 15 ?? ?? ?? ?? "
+                            "F3 0F 5E C8 0F 57 C0 F3 0F 59 48 ??");
+                        if (jitter.valid && jitter.offsets.size() == 1) {
+                            const auto at = start + std::uint32_t(jitter.offsets[0]);
+                            if (dword_at(image, at + 3) == a.renderer_native_size &&
+                                dword_at(image, at + 14) == a.renderer_native_size + 4 &&
+                                relative(image, at + 32, 3, 7) == a.settings_global &&
+                                byte_at(image, at + 46) == a.settings_jitter_amount &&
+                                byte_at(image, at + 66) == a.settings_jitter_scale)
+                                a.camera_update = start;
+                        }
                         break;
                     }
                 }

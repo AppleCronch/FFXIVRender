@@ -130,14 +130,19 @@ int main(int argc, char **argv) {
                   << " packetReturn=" << a.jitter_packet_return << " Halton=" << a.halton_generator
                   << " camera=" << a.camera_update << " cameraReturn=" << a.halton_camera_return
                   << " preview=" << a.preview_accessor << std::dec << '\n';
-        assert(report.supported);
+        assert(report.supported && !report.layout.empty());
+        std::cout << "layout=" << report.layout << std::hex << " mode=" << a.settings_mode
+                  << " gate=" << a.settings_scale_gate << " selector=" << a.settings_selector
+                  << " jitter_scale=" << a.settings_jitter_scale << " jitter_amount=" << a.settings_jitter_amount
+                  << " renderer_native=" << a.renderer_native_size << " game_main_load=" << a.game_main_load_state
+                  << std::dec << '\n';
         // A duplicate otherwise-valid selector must not choose the first match.
         const auto raw = parse_pe(bytes);
         assert(raw);
         const auto selector = find_pattern(raw->read(a.query_size, 128), "48 89 5C 24 08");
         assert(selector.valid);
-        const auto settings = find_pattern(bytes, "4C 8B 05 ?? ?? ?? ?? 45 33 E4 41 80 78 54 02 74 06 45 38 "
-                                                  "60 44 74 71 45 38 60 45 74 6B 41 0F B6 40 55 83 F8 06");
+        const auto settings = find_pattern(bytes, "4C 8B 05 ?? ?? ?? ?? 45 33 E4 41 80 78 ?? 02 74 06 45 38 "
+                                                  "60 ?? 74 71 45 38 60 ?? 74 6B 41 0F B6 40 ?? 83 F8 06");
         assert(settings.offsets.size() == 1);
         auto ambiguous = bytes;
         const auto text = std::find_if(raw->sections.begin(), raw->sections.end(),
@@ -147,6 +152,21 @@ int main(int argc, char **argv) {
                     ambiguous.data() + text->raw_offset + text->raw_size - 64);
         const auto duplicate = inspect_executable(ambiguous);
         assert(!duplicate.quality && !duplicate.supported);
+        // A settings layout that matches no verified row must withhold every native hook,
+        // never fall back to another build's offsets.
+        auto unknown_layout = bytes;
+        unknown_layout[settings.offsets[0] + 13] = 0x60;
+        const auto unknown = inspect_executable(unknown_layout);
+        assert(!unknown.quality && !unknown.jitter && !unknown.supported && unknown.layout.empty() &&
+               !unknown.addresses.settings_global && !unknown.addresses.game_main);
+        // A jitter input offset that disagrees with the matched layout withholds jitter only.
+        const auto camera_body = raw->read(a.camera_update, 0x400);
+        const auto jitter_inputs = find_pattern(camera_body, "F3 0F 10 50 ?? F3 0F 5C 15");
+        assert(jitter_inputs.valid && jitter_inputs.offsets.size() == 1);
+        auto changed_jitter = bytes;
+        changed_jitter[std::size_t(camera_body.data() - bytes.data()) + jitter_inputs.offsets[0] + 4] ^= 0x10;
+        const auto jitter_report = inspect_executable(changed_jitter);
+        assert(jitter_report.quality && !jitter_report.jitter && !jitter_report.supported);
         // Break the current packet->getter branch without touching any file.
         const auto image = parse_pe(bytes);
         assert(image);

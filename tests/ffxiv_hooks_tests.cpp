@@ -115,6 +115,15 @@ struct Fixture {
         s.addresses.render_manager_global = 0x20;
         s.addresses.device_global = 0x30;
         s.addresses.renderer_global = 0x40;
+        // 7.x native layout (first row of native_layouts in ffxiv_signatures.cpp).
+        s.addresses.settings_mode = 0x54;
+        s.addresses.settings_scale_gate = 0x45;
+        s.addresses.settings_selector = 0x55;
+        s.addresses.settings_jitter_scale = 0x4c;
+        s.addresses.settings_jitter_amount = 0x78;
+        s.addresses.settings_size = 0x7c;
+        s.addresses.renderer_native_size = 0x700;
+        s.addresses.game_main_load_state = 0x4100;
         s.dispatcher = dispatch;
         s.handled = s.attempted = s.attempts = 0;
         s.handled_refresh = s.attempted_refresh = 0;
