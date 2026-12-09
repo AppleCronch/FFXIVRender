@@ -150,6 +150,8 @@ struct PreviewSettings {
 
 struct Settings {
     bool logging = true;
+    // Grow an inset borderless game window back to its monitor (see repair_borderless_window).
+    bool borderless_window_fix = true;
     // 0.0 = automatic resolution-based scaling; otherwise explicit multiplier [0.75, 2.0].
     float ui_scale = 0.0f;
     // Menu accent color as 0xRRGGBB (Appearance tab). Default NVIDIA green.

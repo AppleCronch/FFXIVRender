@@ -112,6 +112,7 @@ const std::vector<Field> &fields() {
     static const std::vector<Field> list = [] {
         std::vector<Field> result = {
             FIELD("general", "logging", logging),
+            FIELD("general", "borderless_window_fix", borderless_window_fix),
             FIELD("general", "ui_scale", ui_scale),
             FIELD("general", "ui_accent", ui_accent),
             FIELD("general", "ui_font", ui_font),

@@ -28,6 +28,7 @@
 #include "xivrender/trace.hpp"
 #include <windows.h>
 #include <psapi.h>
+#include <thread>
 #include <wrl/client.h>
 #include <mutex>
 #include <fstream>
@@ -531,8 +532,52 @@ bool save_requested_settings(std::string &error) {
 void request_rescan() {
     app().rescan = true;
 }
+// FFXIV can create its window with a caption, size the swapchain to that client area, then
+// drop the frame without growing the window (seen with ReShade, OptiScaler and Dalamud
+// loaded). The result is a borderless window inset by the old frame (2544x1401 on a
+// 2560x1440 monitor). Only that shape is repaired: no caption or sizing frame, inside its
+// monitor, smaller by at most a frame. The resize is posted from another thread so the
+// game handles it in its own message loop and resizes its swapchain the normal way.
+void repair_borderless_window(HWND window) {
+    static ULONGLONG next_check = 0;
+    static unsigned attempts = 0;
+    const auto now = GetTickCount64();
+    if (now < next_check)
+        return;
+    next_check = now + 1000;
+    if (!window || !IsWindow(window) || IsIconic(window) || !IsWindowVisible(window))
+        return;
+    const auto style = GetWindowLongPtrW(window, GWL_STYLE);
+    if (style & (WS_CAPTION | WS_THICKFRAME | WS_CHILD))
+        return;
+    MONITORINFO info{sizeof(info)};
+    RECT rect{};
+    if (!GetWindowRect(window, &rect) ||
+        !GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &info))
+        return;
+    const auto m = info.rcMonitor;
+    if (EqualRect(&rect, &m)) {
+        attempts = 0;
+        return;
+    }
+    const auto dw = (m.right - m.left) - (rect.right - rect.left), dh = (m.bottom - m.top) - (rect.bottom - rect.top);
+    if (rect.left < m.left || rect.top < m.top || rect.right > m.right || rect.bottom > m.bottom || dw <= 0 ||
+        dh <= 0 || dw > 64 || dh > 128 || attempts >= 3)
+        return;
+    ++attempts;
+    log_message("Borderless window inset by " + std::to_string(dw) + "x" + std::to_string(dh) + " at " +
+                std::to_string(rect.left) + "," + std::to_string(rect.top) + "; resizing to monitor " +
+                std::to_string(m.right - m.left) + "x" + std::to_string(m.bottom - m.top) + " (attempt " +
+                std::to_string(attempts) + "/3)");
+    std::thread([window, m] {
+        SetWindowPos(window, nullptr, m.left, m.top, m.right - m.left, m.bottom - m.top,
+                     SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }).detach();
+}
 void on_reshade_present(reshade::api::effect_runtime *runtime) {
     if(app().stopping || !game_effects(runtime))return;
+    if (app().main_window && app().main_window == runtime->get_hwnd() && settings_snapshot().borderless_window_fix)
+        repair_borderless_window(app().main_window);
     // Poll only the foreground game runtime; private previews and secondary windows must never toggle NR.
     if (app().main_window && app().main_window == runtime->get_hwnd() && app().native_allowed) {
         auto &state = app();
