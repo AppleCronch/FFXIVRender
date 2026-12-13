@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <MinHook.h>
+#include <algorithm>
 #include <array>
+#include <cctype>
+#include <cwctype>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
+#include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -10,9 +16,79 @@
 namespace preview_guard {
 thread_local unsigned private_depth=0;
 inline std::atomic<bool> ready{false};
+inline std::atomic<bool> suppressed_for_lightwarden{false};
+inline std::atomic<int> lightwarden_on_disk{-1};
 inline std::atomic<uint64_t> suppressed{0};
 inline std::atomic<uint64_t> forwarded{0};
 inline std::atomic<HMODULE> owner{nullptr};
+
+inline bool addon_disabled_in_reshade_ini(const std::filesystem::path &dir, const std::string &needle_lower) {
+    std::ifstream in(dir / L"ReShade.ini");
+    if (!in.is_open())
+        return false;
+    bool in_addon_section = false;
+    std::string line;
+    while (std::getline(in, line)) {
+        const auto start = line.find_first_not_of(" \t\r\n");
+        if (start == std::string::npos || line[start] == ';' || line[start] == '#')
+            continue;
+        if (line[start] == '[') {
+            const auto end = line.find(']', start + 1);
+            std::string sec = end != std::string::npos ? line.substr(start + 1, end - start - 1) : std::string{};
+            for (char &c : sec) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            in_addon_section = (sec == "addon");
+            continue;
+        }
+        if (!in_addon_section)
+            continue;
+        const auto eq = line.find('=');
+        if (eq == std::string::npos)
+            continue;
+        std::string key = line.substr(start, eq - start);
+        while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) key.pop_back();
+        for (char &c : key) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (key == "disabledaddons") {
+            std::string val = line.substr(eq + 1);
+            for (char &c : val) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            return val.find(needle_lower) != std::string::npos;
+        }
+    }
+    return false;
+}
+
+inline bool lightwarden_loaded() {
+    if (suppressed_for_lightwarden.load(std::memory_order_relaxed))
+        return true;
+    if (GetModuleHandleW(L"Lightwarden.addon64") != nullptr ||
+        GetModuleHandleW(L"Lightwarden.addon") != nullptr) {
+        suppressed_for_lightwarden.store(true, std::memory_order_release);
+        return true;
+    }
+    // ReShade may load REST before Lightwarden depending on directory order.
+    // Check once whether Lightwarden.addon64 is present and enabled on disk.
+    int disk = lightwarden_on_disk.load(std::memory_order_relaxed);
+    if (disk < 0) {
+        disk = 0;
+        HMODULE self = nullptr;
+        wchar_t path[32768]{};
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(&lightwarden_loaded), &self) &&
+            GetModuleFileNameW(self, path, 32768)) {
+            const auto dir = std::filesystem::path(path).parent_path();
+            std::error_code ec;
+            const bool exists = std::filesystem::is_regular_file(dir / L"Lightwarden.addon64", ec) ||
+                                std::filesystem::is_regular_file(dir / L"Lightwarden.addon", ec);
+            if (exists && !addon_disabled_in_reshade_ini(dir, "lightwarden"))
+                disk = 1;
+        }
+        lightwarden_on_disk.store(disk, std::memory_order_release);
+    }
+    if (disk != 0) {
+        suppressed_for_lightwarden.store(true, std::memory_order_release);
+        return true;
+    }
+    return false;
+}
 inline std::mutex mutex;
 inline std::vector<void*> callbacks;
 inline std::vector<void(*)()> resetters;
@@ -35,7 +111,9 @@ bool from_rest(void* address){
     if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
             reinterpret_cast<LPCWSTR>(address),&module)||!GetModuleFileNameW(module,path,32768))return false;
     auto name=wcsrchr(path,L'\\');name=name?name+1:path;
-    if(_wcsicmp(name,L"ReshadeEffectShaderToggler.addon64")&&_wcsicmp(name,L"ReshadeEffectShaderToggler.addon"))return false;
+    std::wstring lower(name);
+    for(wchar_t &ch:lower) ch=static_cast<wchar_t>(std::towlower(ch));
+    if(lower.find(L"shadertoggler")==std::wstring::npos)return false;
     owner=module;return true;
 }
 
@@ -48,7 +126,7 @@ template<class R,class... A> struct Bank<R(*)(A...)>{
     inline static std::array<std::atomic<Fn>,32> originals{};
     inline static size_t count=0;
     template<size_t I> static R call(A... args){
-        if(private_depth || foreign_device(args...)){++suppressed;if constexpr(!std::is_void_v<R>)return R{};else return;}
+        if(private_depth || foreign_device(args...) || lightwarden_loaded()){++suppressed;if constexpr(!std::is_void_v<R>)return R{};else return;}
         if(auto fn=originals[I].load()){++forwarded;return fn(std::forward<A>(args)...);}
         if constexpr(!std::is_void_v<R>)return R{};
     }
@@ -76,7 +154,19 @@ template<class Fn>void protect(void* callback){
     }
 }
 void register_event(reshade::addon_event event,void* callback){
-    if(from_rest(callback))switch(event){
+    if(from_rest(callback)){
+        // Lightwarden loads alphabetically before REST and provides its own pre-UI
+        // ReShade pass. Drop REST registrations automatically so users never need
+        // to manually disable/rename REST or restart the game.
+        if(lightwarden_loaded()){
+            static std::atomic<bool> logged{false};
+            if(!logged.exchange(true,std::memory_order_relaxed))
+                reshade::log::message(reshade::log::level::info,
+                    "XIVRenderPhase: Lightwarden detected; automatically disabling ReshadeEffectShaderToggler (REST) for this session.");
+            ++suppressed;
+            return;
+        }
+        switch(event){
 #define GUARD(e) case reshade::addon_event::e:protect<reshade::addon_event_traits<reshade::addon_event::e>::decl>(callback);break
         GUARD(init_device);GUARD(destroy_device);
         GUARD(init_effect_runtime);GUARD(destroy_effect_runtime);
@@ -87,11 +177,15 @@ void register_event(reshade::addon_event event,void* callback){
         GUARD(reshade_open_overlay);GUARD(reshade_overlay_uniform_variable);GUARD(reshade_overlay_technique);
 #undef GUARD
         default:break;
+        }
     }
     original_register(event,callback);
 }
 void register_overlay(const char* name,void(*callback)(reshade::api::effect_runtime*)){
-    if(from_rest(reinterpret_cast<void*>(callback)))protect<decltype(callback)>(reinterpret_cast<void*>(callback));
+    if(from_rest(reinterpret_cast<void*>(callback))){
+        if(lightwarden_loaded()){++suppressed;return;}
+        protect<decltype(callback)>(reinterpret_cast<void*>(callback));
+    }
     original_overlay(name,callback);
 }
 void remove_callbacks(){

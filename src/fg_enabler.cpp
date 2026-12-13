@@ -1,5 +1,6 @@
 #include "xivrender/fg_backend.hpp"
 #include "xivrender/fg_diagnostics.hpp"
+#include "xivrender/gpu_telemetry.hpp"
 #include "xivrender/ngx_parameters.hpp"
 #include "xivrender/enabler_pacing.hpp"
 #include "xivrender/enabler_camera.hpp"
@@ -486,12 +487,13 @@ class Enabler final : public Backend {
                            std::any_of(groups.begin(), groups.end(), [](const Group &g) { return !g.busy; });
                 })) { error = "Enabler output queue did not retire"; return false; }
             if (!checked(worker_result.load(), "Enabler presentation worker", error)) return false;
-            // Release generated textures only when interpolation is disabled; keep
-            // warm slots allocated across dynamic MFG factor changes so upshifts
-            // never stall on CreateCommittedResource.
-            if (!active) {
+            // Release generated textures when interpolation is disabled, OR under
+            // severe VRAM pressure (>= 90% of budget) so idle higher-factor slots
+            // give VRAM back. Otherwise keep warm slots allocated across dynamic
+            // MFG factor changes so upshifts never stall on CreateCommittedResource.
+            if (!active || gpu_telemetry::vram_pressure() >= 0.90f) {
                 for(auto &g:groups)if(!g.busy)
-                    for(auto &tex:g.generated)tex.Reset();
+                    for(unsigned n=active?count:0;n<g.generated.size();++n)g.generated[n].Reset();
             }
             current = 0;
             while (groups[current].busy) ++current;
@@ -511,7 +513,7 @@ class Enabler final : public Backend {
         parameters.Set("DLSSG.BackbufferHeight", p.height);
         parameters.Set("Width", p.width); parameters.Set("Height", p.height);
         parameters.Set("DLSSG.CmdQueue", static_cast<void *>(queue.Get()));
-        const bool owned_ui=active&&p.ui_coverage;
+        const bool owned_ui=active&&p.ui_coverage&&!p.hud_interpolation;
         if(ui_mode_known&&previous_ui_mode!=owned_ui)reset_next=true;
         previous_ui_mode=owned_ui;ui_mode_known=true;
         groups[current].reset=p.reset||reset_next;
@@ -540,7 +542,7 @@ class Enabler final : public Backend {
         parameters.Set("DLSSG.Backbuffer", static_cast<void *>(real.Get()));
         parameters.Set("DLSSG.Depth", static_cast<void *>(p.depth));
         parameters.Set("DLSSG.MVecs", static_cast<void *>(p.motion));
-        parameters.Set("DLSSG.HUDLess", static_cast<void *>(p.hudless));
+        parameters.Set("DLSSG.HUDLess", p.hud_interpolation ? nullptr : static_cast<void *>(p.hudless));
         parameters.Set("DLSSG.ColorBuffersHDR", p.hdr ? 1u : 0u);
         parameters.Set("DLSSG.DepthInverted", p.camera.inverted ? 1u : 0u);
         parameters.Set("DLSSG.CameraNear", p.camera.near_plane);
