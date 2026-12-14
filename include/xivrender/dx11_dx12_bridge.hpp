@@ -82,6 +82,7 @@ class Bridge {
     unsigned height() const;
     unsigned slot_count() const;
     bool reuses_surfaces() const;
+    std::string fence_summary() const;
 
   private:
     struct Impl;

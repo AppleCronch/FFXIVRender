@@ -88,7 +88,8 @@ struct Pipeline::Impl {
     Key running, pending;
     ComPtr<ID3D12Fence> pending_completion;
     std::uint64_t pending_completion_value = 0;
-    ULONGLONG pending_since = 0, budget_checked = 0, retry_at = 0, budget_needed = 0;
+    ULONGLONG pending_since = 0, budget_checked = 0, retry_at = 0, budget_needed = 0, busy_since = 0;
+    unsigned consecutive_busy = 0;
     bool was_enabled = false, was_paused = false, reset_next = true, failed = false, recreate = false;
     const void *previous_sr = nullptr;
     unsigned previous_guide_width = 0, previous_guide_height = 0;
@@ -209,6 +210,8 @@ struct Pipeline::Impl {
         memory_retry = false;
         retry_at = 0;
         retry_delay = 1;
+        busy_since = 0;
+        consecutive_busy = 0;
         status.failure_category = FailureCategory::None;
         status.failure_remediation.clear();
         status.retry_attempts = 0;
@@ -291,6 +294,8 @@ struct Pipeline::Impl {
         reset_next = true;
         previous_sr = nullptr;
         frame_seen = false;
+        busy_since = 0;
+        consecutive_busy = 0;
         return true;
     }
     bool publish(interop::Frame &frame, std::string &error) {
@@ -551,12 +556,30 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
     auto begin = s.bridge.TryBegin(frame, error);
     if (begin == interop::BeginResult::Busy) {
         ++report.paced;
-        begin = s.bridge.Begin(frame, 250, error);
-        if (begin == interop::BeginResult::Busy)
-            return s.memory_failure("NR waiting for command retirement: " + error);
+        // Keep the wait short so we don't starve Present/FG on d3d11_work::Guard.
+        // If GPU retirement takes longer than ~1 frame, skip NR for this frame
+        // rather than triggering a full D3D12 teardown on a transient stutter.
+        begin = s.bridge.Begin(frame, 20, error);
+        if (begin == interop::BeginResult::Busy) {
+            const auto now = GetTickCount64();
+            if (!s.busy_since)
+                s.busy_since = now;
+            ++s.consecutive_busy;
+            const auto fences = s.bridge.fence_summary();
+            if (now - s.busy_since >= 2000) {
+                s.busy_since = 0;
+                s.consecutive_busy = 0;
+                return s.memory_failure("NR waiting for command retirement (" + fences + "): " + error);
+            }
+            ++report.skipped;
+            report.message = "NR pacing: GPU command retirement busy (" + fences + ")";
+            return false;
+        }
     }
     if (begin != interop::BeginResult::Ready || !frame)
         return s.fail(error);
+    s.busy_since = 0;
+    s.consecutive_busy = 0;
     s.harvest_timestamp(frame->index, cfg.edit_cadence);
     if (s.engine.Status().phase == EnginePhase::Open) {
         const bool created = s.engine.RecordCreate(frame->commands, error);

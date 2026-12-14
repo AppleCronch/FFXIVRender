@@ -505,7 +505,7 @@ class Output final : public IDXGISwapChain4 {
             // as the provider enters its presentation/pacing wait.
             finish_frame();
             sealed = true;
-            context_owner.lock.unlock();
+            context_owner.unlock();
         };
         const auto hr = generator
                             ? generator->present(sync, flags,
@@ -536,7 +536,7 @@ class Output final : public IDXGISwapChain4 {
         const auto release_render_context = [&] {
             finish_frame();
             sealed = true;
-            context_owner.lock.unlock();
+            context_owner.unlock();
         };
         const auto hr = generator
                             ? generator->present(sync, flags,

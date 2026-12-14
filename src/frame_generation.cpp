@@ -1132,7 +1132,7 @@ struct Presenter::Impl final : Global::Sink {
         // The provider may pace/block here. Its lifetime is protected by the
         // independent presentation mutex, not the native render/context locks.
         engine.unlock();
-        context_owner.lock.unlock();
+        context_owner.unlock();
         note_timing(TimingPhase::Transport, elapsed_ms(preparation_started));
         if (presenting_latency_frame) {
             backend->marker(3, presenting_latency_frame);

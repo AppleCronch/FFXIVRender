@@ -23,6 +23,7 @@
 #include "xivrender/vram_guard.hpp"
 #include "xivrender/overlay.hpp"
 #include "xivrender/native_dlss.hpp"
+#include "xivrender/d3d11_work.hpp"
 #include "xivrender/ffxiv_signatures.hpp"
 #include "xivrender/ffxiv_hooks.hpp"
 #include "xivrender/runtime_bundle.hpp"
@@ -194,6 +195,14 @@ void on_swapchain(reshade::api::swapchain *chain, bool) {
     gpu_telemetry::attach(d3d11_device);
     if (settings_snapshot().vram_emergency_mip_cap)
         vram_guard::attach(d3d11_device);
+    {
+        bool mt_changed = false;
+        const auto mt = d3d11_work::attach_device(d3d11_device, &mt_changed);
+        if (mt_changed)
+            log_message("D3D11 multithread protection: supported=" + std::to_string(mt.supported ? 1 : 0) +
+                        ", previously_protected=" + std::to_string(mt.previously_protected ? 1 : 0) +
+                        ", now_protected=" + std::to_string(mt.now_protected ? 1 : 0));
+    }
     if (a.native_allowed) {
         auto *device = reinterpret_cast<ID3D11Device *>(chain->get_device()->get_native());
         Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
@@ -331,6 +340,7 @@ void destroy_swapchain(reshade::api::swapchain *chain, bool resize) {
         }
         mip::detach();
         depth::reset();
+        d3d11_work::detach_device();
     }
 }
 void on_present(reshade::api::command_queue *, reshade::api::swapchain *chain, const reshade::api::rect *,
