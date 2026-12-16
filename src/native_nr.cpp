@@ -39,6 +39,7 @@ void set_root(const std::filesystem::path &root) {
     auto &s = host();
     std::lock_guard lock(s.mutex);
     s.root = root;
+    s.pipeline.SetCrashLog(&log_message);
 }
 void attach_device(ID3D11Device *device) {
     if (!device)

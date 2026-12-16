@@ -354,7 +354,7 @@ int wmain(int argc, wchar_t **argv) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     if (argc != 2 && argc != 4 && argc != 5) {
         std::cerr << "Usage: nr_pipeline_probe <absolute private addon-root containing XIVRender/runtime> "
-                     "[width height [--host-control-test|--ui-thread-disable|--live-tuning]]\n";
+                     "[width height [--host-control-test|--ui-thread-disable|--live-tuning|--benchmark]]\n";
         return 2;
     }
     try {
@@ -380,6 +380,7 @@ int wmain(int argc, wchar_t **argv) {
             return true;
         } : nullptr);
         pipeline.Attach(fixture.native_device.Get(), root);
+        pipeline.SetCrashLog(&xivrender::log_message);
         xivrender::NeuralRenderingSettings settings;
         settings.enabled = true;
         settings.pause_on_focus_loss = true;
@@ -421,6 +422,33 @@ int wmain(int argc, wchar_t **argv) {
                     pipeline.Attach(fixture.native_device.Get(), root);
                 }
                 std::cout << "PASS: NR and PreSR released and resumed under simulated VRAM pressure\n";
+                return 0;
+            }
+            if (std::wstring_view(argv[4]) == L"--benchmark") {
+                // Steady single-pass cost at the requested model size. Compare
+                // the same arguments between builds on an otherwise idle GPU.
+                apply(pipeline, fixture, settings, 120, "Benchmark warmup");
+                auto frame = fixture.frame();
+                frame.reset = true;
+                require(pipeline.Process(frame, settings, true), "Benchmark reset frame was skipped");
+                const auto hash = fixture.readback("Benchmark reset frame");
+                const auto applied = pipeline.Status().applied;
+                LARGE_INTEGER start{}, stop{}, frequency{};
+                QueryPerformanceFrequency(&frequency);
+                QueryPerformanceCounter(&start);
+                constexpr unsigned frames = 600;
+                for (unsigned i = 0; i < frames; ++i)
+                    pipeline.Process(fixture.frame(), settings, true);
+                fixture.readback("Benchmark final frame");
+                QueryPerformanceCounter(&stop);
+                const auto status = pipeline.Status();
+                std::cout << "BENCHMARK " << width << 'x' << height << ": applied="
+                          << status.applied - applied << '/' << frames << ", wall_ms_per_frame="
+                          << double(stop.QuadPart - start.QuadPart) * 1000.0 / double(frequency.QuadPart) / frames
+                          << ", gpu_ms=" << status.gpu_ms << ", cpu_ms=" << status.cpu_ms
+                          << ", reset_hash=" << hash << '\n';
+                std::string error;
+                require(pipeline.Shutdown(5000, error), error);
                 return 0;
             }
             if (std::wstring_view(argv[4]) == L"--live-tuning") {

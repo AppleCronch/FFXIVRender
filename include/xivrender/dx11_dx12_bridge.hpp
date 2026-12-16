@@ -78,6 +78,8 @@ class Bridge {
     ID3D12Device *device12() const;
     ID3D12CommandQueue *queue12() const;
     ID3D12Fence *completion_fence() const;
+    ID3D12Fence *input_fence() const;
+    ID3D12Fence *retire_fence() const;
     unsigned width() const;
     unsigned height() const;
     unsigned slot_count() const;

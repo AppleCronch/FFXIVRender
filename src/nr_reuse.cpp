@@ -3,6 +3,7 @@
 // No precision substitution; unknown modules always execute in full.
 #include "xivrender/nr_reuse.hpp"
 #include "xivrender/nr_vit_reuse.hpp"
+#include "xivrender/nr_trace.hpp"
 #include <windows.h>
 #include <d3d12.h>
 #include <bcrypt.h>
@@ -87,6 +88,7 @@ struct Evaluation {
     bool reset = false, skipping = false, finished = false, guarded = false, rejected = false;
 };
 thread_local Evaluation eval;
+thread_local GpuTrace *traced = nullptr;
 struct State {
     std::mutex mutex, install_mutex;
     DlssNrVitReuse::Filter filter;
@@ -146,8 +148,7 @@ int __cdecl function(ID3D12Device *d, void *m, const char *n, void **out) {
         auto role = DlssNrVitReuse::RoleOf(n);
         s.roles.Add(*out, m, role, s.modules[m]);
         s.fp8.Add(*out, m, role, s.modules[m] == 1417240);
-        if (!s.audit.empty())
-            s.names[*out] = n;
+        s.names[*out] = n; // Also identifies kernels in crash reports.
         if (role == DlssNrVitReuse::Role::Start)
             std::fprintf(stderr, "NR reuse start kernel: %s verified=%d\n", n, s.modules[m] != 0);
     }
@@ -175,6 +176,7 @@ int __cdecl destroy_function(ID3D12Device *d, void *f) {
         s.fp8.RemoveFunction(f);
         if (s.roles.RemoveFunction(f))
             s.filter.Clear();
+        s.names.erase(f);
     }
     return s.destroy_function(d, f);
 }
@@ -523,11 +525,33 @@ template <class K> int dispatch(ID3D12GraphicsCommandList *c, const K *k, unsign
     // the tracking lock across a driver call, including unrelated DLSS work.
     return filtered ? (kept.empty() ? 0 : driver(c, kept.data(), unsigned(kept.size()))) : driver(c, k, n);
 }
+// Mark what actually reaches the driver, after any reuse filtering.
+template <class K> void mark(ID3D12GraphicsCommandList *c, const K *k, unsigned n) {
+    if (!traced || c != traced->identity || !k || !n)
+        return;
+    auto &s = state();
+    char name[sizeof(GpuTrace::Step::name)] = "unknown";
+    {
+        std::lock_guard lock(s.mutex);
+        if (const auto found = s.names.find(k->function); found != s.names.end())
+            std::snprintf(name, sizeof(name), "%s", found->second.c_str());
+    }
+    const uint32_t grid[]{k->grid.x, k->grid.y, k->grid.z}, block[]{k->block.x, k->block.y, k->block.z};
+    traced->step(name, true, grid, block, n);
+}
+int __cdecl driver_launch(ID3D12GraphicsCommandList *c, const Kernel *k, unsigned n) {
+    mark(c, k, n);
+    return state().launch(c, k, n);
+}
+int __cdecl driver_launch_ex(ID3D12GraphicsCommandList *c, const KernelEx *k, unsigned n) {
+    mark(c, k, n);
+    return state().launch_ex(c, k, n);
+}
 int __cdecl launch(ID3D12GraphicsCommandList *c, const Kernel *k, unsigned n) {
-    return dispatch(c, k, n, state().launch);
+    return dispatch(c, k, n, &driver_launch);
 }
 int __cdecl launch_ex(ID3D12GraphicsCommandList *c, const KernelEx *k, unsigned n) {
-    return dispatch(c, k, n, state().launch_ex);
+    return dispatch(c, k, n, &driver_launch_ex);
 }
 } // namespace
 bool install() {
@@ -598,6 +622,9 @@ bool install() {
     s.installed = true;
     std::fprintf(stderr, "NR reuse hooks installed\n");
     return true;
+}
+void trace(GpuTrace *target) {
+    traced = target && target->version == GpuTrace::current_version ? target : nullptr;
 }
 void begin(const void *f, bool reset, bool force_compute, unsigned interval, unsigned remaining,
            ID3D12Fence *fence, uint64_t value) {

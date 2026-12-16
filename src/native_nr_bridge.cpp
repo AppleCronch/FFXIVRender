@@ -213,7 +213,11 @@ extern "C" std::uint32_t __cdecl XIVNR_Evaluate(xivrender::nr::Session *session,
     parameters->Get("XIVRender.BottleneckCompute", &force_compute);
     reuse::begin(feature, reset != 0, force_compute != 0, interval, remaining,
                  static_cast<ID3D12Fence *>(fence), value);
+    void *trace = nullptr;
+    parameters->Get("XIVRender.Trace", &trace);
+    reuse::trace(static_cast<GpuTrace *>(trace));
     volatile auto result = session->evaluate(commands, feature, parameters, nullptr);
+    reuse::trace(nullptr);
     const auto counts = reuse::end(result == success);
     parameters->Set("XIVRender.BottleneckComputed", counts.computed);
     parameters->Set("XIVRender.BottleneckReused", counts.reused);

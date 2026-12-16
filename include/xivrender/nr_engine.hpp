@@ -12,6 +12,7 @@ struct ID3D12Resource;
 struct ID3D12Fence;
 
 namespace xivrender::nr {
+struct GpuTrace;
 
 enum class EnginePhase { Closed, Open, CreationRecorded, Creating, Ready, Failed, DeviceLost };
 
@@ -35,7 +36,7 @@ struct Evaluation {
     unsigned bottleneck_interval = 1;
     bool first_pass_reuse_only = true;
     const std::array<NrPassProfile, 8> *live_profiles = nullptr; // Consumed during recording.
-
+    GpuTrace *trace = nullptr; // Optional GPU progress markers for this list.
 };
 
 struct EngineStatus {

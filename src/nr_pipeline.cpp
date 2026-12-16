@@ -1,5 +1,6 @@
 #include "xivrender/nr_pipeline.hpp"
 #include "xivrender/nr_engine.hpp"
+#include "xivrender/nr_recorder.hpp"
 #include "xivrender/dx11_dx12_bridge.hpp"
 #include <windows.h>
 #include <dxgi1_4.h>
@@ -82,6 +83,8 @@ struct Pipeline::Impl {
     ComPtr<ID3D11Device> attached;
     std::filesystem::path root;
     interop::Bridge bridge;
+    Recorder recorder;
+    Recorder::Log crash_log = nullptr;
     Engine engine;
     Images images;
     PipelineStatus status;
@@ -288,6 +291,7 @@ struct Pipeline::Impl {
         reset_timestamps();
         if (!bridge.Shutdown(0, error))
             return false;
+        recorder.Stop(); // Every list that could write markers has retired.
         running = {};
         status.active_runtime.clear();
         status.width = status.height = status.passes = 0;
@@ -299,8 +303,10 @@ struct Pipeline::Impl {
         return true;
     }
     bool publish(interop::Frame &frame, std::string &error) {
+        recorder.End(frame.index);
         if (!bridge.Submit(frame, error))
             return fail(error);
+        recorder.Submitted(frame.index, frame.completion_value);
         if (engine.HasPendingSubmission()) {
             pending_completion = bridge.completion_fence();
             pending_completion_value = frame.completion_value;
@@ -330,6 +336,9 @@ Pipeline::~Pipeline() {
 void Pipeline::Attach(ID3D11Device *device, const std::filesystem::path &root) {
     impl_->attached = device;
     impl_->root = root;
+}
+void Pipeline::SetCrashLog(void (*log)(const std::string &)) {
+    impl_->crash_log = log;
 }
 void Pipeline::Retry() {
     auto &s = *impl_;
@@ -508,6 +517,13 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
         if (!s.bridge.Initialize(s.attached.Get(), target.width, target.height, double_buffer ? 2u : 3u, error,
                                  !double_buffer))
             return s.fail(error);
+        if (s.crash_log) {
+            std::string unavailable;
+            if (!s.recorder.Start(s.bridge.device12(), s.attached.Get(),
+                                  {s.bridge.input_fence(), s.bridge.completion_fence(), s.bridge.retire_fence()},
+                                  s.crash_log, unavailable))
+                s.crash_log("NR crash recorder unavailable: " + unavailable);
+        }
         const auto runtime = s.root / L"XIVRender/runtime";
         auto nr_dll = runtime / L"nr" / std::filesystem::path(cfg.runtime_id) / L"nvngx_dlssnr.dll";
         {
@@ -582,6 +598,8 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
     s.consecutive_busy = 0;
     s.harvest_timestamp(frame->index, cfg.edit_cadence);
     if (s.engine.Status().phase == EnginePhase::Open) {
+        if (auto *trace = s.recorder.Begin(frame->index, frame->commands))
+            trace->step("model creation");
         const bool created = s.engine.RecordCreate(frame->commands, error);
         const auto model_error = error;
         if (!s.engine.HasPendingSubmission()) {
@@ -636,6 +654,9 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
                        (s.frame_seen && input.frame_id != s.previous_frame + 1) ||
                        input.sr_feature != s.previous_sr || f.guide_width != s.previous_guide_width ||
                        f.guide_height != s.previous_guide_height;
+    auto *trace = s.recorder.Begin(frame->index, frame->commands);
+    if (trace)
+        trace->step("input transitions");
     transition(frame->commands, *frame, true);
     Evaluation evaluation{frame->colour_in.texture12.Get(),
                           frame->depth.texture12.Get(),
@@ -646,6 +667,7 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
                           float(target.width),
                           float(target.height),
                           cfg.feedback};
+    evaluation.trace = trace;
     evaluation.live_profiles = keep_current_grid ? nullptr : &profiles;
     evaluation.bottleneck_interval = cfg.bottleneck_interval;
     evaluation.first_pass_reuse_only = cfg.first_pass_reuse_only;
@@ -654,6 +676,8 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
         frame->commands->EndQuery(s.timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, frame->index * 2);
     const bool evaluated = s.engine.RecordEvaluate(frame->commands, evaluation, error);
     const auto model_error = error;
+    if (trace)
+        trace->step("timing and output transitions");
     if (record_ts && evaluated) {
         frame->commands->EndQuery(s.timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, frame->index * 2 + 1);
         frame->commands->ResolveQueryData(s.timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, frame->index * 2, 2,

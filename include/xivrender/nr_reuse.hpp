@@ -2,10 +2,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <cstdint>
 struct ID3D12Fence;
+namespace xivrender::nr {
+struct GpuTrace;
+}
 namespace xivrender::nr::reuse {
 bool install();
 void begin(const void *feature, bool reset, bool force_compute, unsigned interval, unsigned remaining,
            ID3D12Fence *fence, uint64_t value);
+// Mark each model kernel launched on this thread until called with null.
+void trace(GpuTrace *);
 struct Counts {
     unsigned computed = 0, reused = 0;
     bool disabled = false, rejected = false;

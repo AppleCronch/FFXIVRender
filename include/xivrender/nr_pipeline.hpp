@@ -49,6 +49,9 @@ class Pipeline {
     Pipeline(const Pipeline &) = delete;
     Pipeline &operator=(const Pipeline &) = delete;
     void Attach(ID3D11Device *native_device, const std::filesystem::path &addon_root);
+    // Enables the GPU crash recorder for later model generations. The callback
+    // runs on a watcher thread and must not call back into this pipeline.
+    void SetCrashLog(void (*log)(const std::string &));
     bool Process(const FrameInput &, const NeuralRenderingSettings &, bool focused);
     // Split async submission for PreSR so D3D12 NR overlaps with D3D11 DLSS.
     bool BeginAsync(const FrameInput &, const NeuralRenderingSettings &, bool focused);

@@ -1,5 +1,6 @@
 #include "xivrender/nr_engine.hpp"
 #include "xivrender/nr_feedback.hpp"
+#include "xivrender/nr_trace.hpp"
 #include "xivrender/native_nr_api.hpp"
 #include "xivrender/ngx_parameters.hpp"
 #include "xivrender/d3d12_identity.hpp"
@@ -345,6 +346,8 @@ bool Engine::RecordEvaluate(ID3D12GraphicsCommandList *commands, const Evaluatio
         for (unsigned i = 0; i < s.config.passes; ++i) {
             ID3D12Resource *color = frame.color;
             if (i) {
+                if (frame.trace)
+                    frame.trace->step("feedback between passes");
                 D3D12_RESOURCE_BARRIER barrier{};
                 barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                 barrier.Transition = {frame.output, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
@@ -380,6 +383,9 @@ bool Engine::RecordEvaluate(ID3D12GraphicsCommandList *commands, const Evaluatio
             p.Set("XIVRender.PreviousFenceValue", static_cast<unsigned long long>(s.last_submission_value));
             p.Set("XIVRender.BottleneckInterval",
                   i && frame.first_pass_reuse_only ? 1u : frame.bottleneck_interval);
+            p.Set("XIVRender.Trace", static_cast<void *>(frame.trace));
+            if (frame.trace)
+                frame.trace->step(("model pass " + std::to_string(i + 1) + " setup").c_str());
             const auto result = s.evaluate(s.session, commands, s.features[i], &p);
             unsigned computed=0,reused=0,disabled=0;
             p.Get("XIVRender.BottleneckComputed",&computed); p.Get("XIVRender.BottleneckReused",&reused);
