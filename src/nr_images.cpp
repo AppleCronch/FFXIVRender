@@ -545,7 +545,24 @@ bool Images::HasHistory() const {
     return s.history_valid && s.history[0] && s.history[1];
 }
 void Images::Reset() {
-    *impl_ = Impl{};
+    // Drop cached views and temporary textures before bridge teardown so no
+    // shared inputs or native crops are kept alive, but retain the D3D11
+    // device's compiled compute shaders and context state so NR setting
+    // changes do not re-trigger a multi-second driver shader compile.
+    auto &s = *impl_;
+    s.views = {};
+    s.composite.Reset();
+    s.composite_view.Reset();
+    s.history = {};
+    s.history_srv = {};
+    s.history_uav = {};
+    s.luma = {};
+    s.luma_srv = {};
+    s.luma_uav = {};
+    s.history_index = 0;
+    s.history_valid = false;
+    s.width = s.height = 0;
+    s.format = DXGI_FORMAT_UNKNOWN;
 }
 bool Images::Prepare(ID3D11Device *device, const SourceFrame &f, unsigned mw, unsigned mh,
                      ID3D11UnorderedAccessView *color, ID3D11UnorderedAccessView *depth,
