@@ -296,6 +296,10 @@ void Recorder::Watch(std::shared_ptr<State> state) {
         const auto done = s.complete->GetCompletedValue();
         const auto now = GetTickCount64();
         const bool lost = done == removed;
+        unsigned active_jobs = 0;
+        for (unsigned i = 0; i < max_slots; ++i)
+            if (s.jobs[i].phase == State::Job::Phase::Submitted && (lost || done < s.jobs[i].value))
+                ++active_jobs;
         for (unsigned i = 0; i < max_slots; ++i) {
             auto &job = s.jobs[i];
             if (job.phase != State::Job::Phase::Submitted)
@@ -330,7 +334,8 @@ void Recorder::Watch(std::shared_ptr<State> state) {
                 job.reports = due;
                 ++s.reports;
                 lines.push_back((lost ? "GPU lost after " : "stall of ") + std::to_string(age) + " ms; " +
-                                s.progress(i) + "; " + s.fences());
+                                s.progress(i) + "; active_jobs=" + std::to_string(active_jobs) + "; " +
+                                s.fences());
             }
         }
         const auto log = s.log;

@@ -523,6 +523,10 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
                                   {s.bridge.input_fence(), s.bridge.completion_fence(), s.bridge.retire_fence()},
                                   s.crash_log, unavailable))
                 s.crash_log("NR crash recorder unavailable: " + unavailable);
+            else
+                s.crash_log("NR crash recorder: armed (slots=" + std::to_string(s.bridge.slot_count()) +
+                            ", reuse_surfaces=" + std::to_string(s.bridge.reuses_surfaces() ? 1 : 0) +
+                            ", serialized_eval=1)");
         }
         const auto runtime = s.root / L"XIVRender/runtime";
         auto nr_dll = runtime / L"nr" / std::filesystem::path(cfg.runtime_id) / L"nvngx_dlssnr.dll";
@@ -567,6 +571,37 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
         ++report.skipped;
         report.message = "NR ignored a repeated real-frame identifier";
         return false;
+    }
+    if (s.engine.Status().phase == EnginePhase::Creating && !s.engine.Ready()) {
+        report.message = "NR model initialization is completing on the GPU";
+        return false;
+    }
+    // Serialize stateful NVSDK_NGX_D3D12_EvaluateFeature calls on the same
+    // feature handle: never record frame N+1 on CPU while frame N is still
+    // executing on queue12, while keeping multi-slot D3D11 retirement intact.
+    if (s.engine.Status().phase == EnginePhase::Ready) {
+        auto idle = s.bridge.WaitForD3D12Idle(0, error);
+        if (idle == interop::BeginResult::Busy) {
+            ++report.paced;
+            idle = s.bridge.WaitForD3D12Idle(20, error);
+            if (idle == interop::BeginResult::Busy) {
+                const auto now = GetTickCount64();
+                if (!s.busy_since)
+                    s.busy_since = now;
+                ++s.consecutive_busy;
+                const auto fences = s.bridge.fence_summary();
+                if (now - s.busy_since >= 2000) {
+                    s.busy_since = 0;
+                    s.consecutive_busy = 0;
+                    return s.memory_failure("NR waiting for previous evaluation (" + fences + "): " + error);
+                }
+                ++report.skipped;
+                report.message = "NR pacing: previous NR evaluation still in flight (" + fences + ")";
+                return false;
+            }
+        }
+        if (idle != interop::BeginResult::Ready)
+            return s.fail(error);
     }
     interop::Frame *frame = nullptr;
     auto begin = s.bridge.TryBegin(frame, error);

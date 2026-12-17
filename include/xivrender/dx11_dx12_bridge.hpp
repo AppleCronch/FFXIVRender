@@ -53,6 +53,10 @@ class Bridge {
     // prevents an overloaded caller from alternating processed/clean frames
     // or allocating additional image bundles merely to queue more work.
     BeginResult Begin(Frame *&frame, unsigned timeout_ms, std::string &error);
+    // Wait until all previously submitted D3D12 work on queue12 has completed.
+    // Serializes stateful model evaluations that share a single feature handle
+    // without discarding multi-slot D3D11 consumer retirement.
+    BeginResult WaitForD3D12Idle(unsigned timeout_ms, std::string &error);
     // Publish converted D3D11 inputs, wait on DX12, execute the closed caller
     // list and signal completion_fence()/frame.completion_value. Inputs must no
     // longer be bound as writable D3D11 views when this is called.
