@@ -302,9 +302,19 @@ struct Pipeline::Impl {
         consecutive_busy = 0;
         return true;
     }
+    struct PhaseScope {
+        Recorder &recorder;
+        PhaseScope(Recorder &r, const char *name) : recorder(r) { recorder.EnterPhase(name); }
+        ~PhaseScope() { recorder.LeavePhase(); }
+    };
     bool publish(interop::Frame &frame, std::string &error) {
         recorder.End(frame.index);
-        if (!bridge.Submit(frame, error))
+        bool submitted = false;
+        {
+            PhaseScope scope(recorder, "bridge.Submit");
+            submitted = bridge.Submit(frame, error);
+        }
+        if (!submitted)
             return fail(error);
         recorder.Submitted(frame.index, frame.completion_value);
         if (engine.HasPendingSubmission()) {
@@ -635,7 +645,11 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
     if (s.engine.Status().phase == EnginePhase::Open) {
         if (auto *trace = s.recorder.Begin(frame->index, frame->commands))
             trace->step("model creation");
-        const bool created = s.engine.RecordCreate(frame->commands, error);
+        bool created = false;
+        {
+            Impl::PhaseScope scope(s.recorder, "RecordCreate");
+            created = s.engine.RecordCreate(frame->commands, error);
+        }
         const auto model_error = error;
         if (!s.engine.HasPendingSubmission()) {
             std::string ignored;
@@ -669,8 +683,13 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
             return false;
         }
     }
-    if (!s.images.Prepare(s.attached.Get(), f, target.width, target.height, frame->colour_in.uav11.Get(),
-                          frame->depth.uav11.Get(), frame->motion.uav11.Get(), error, &cfg)) {
+    bool prepared = false;
+    {
+        Impl::PhaseScope scope(s.recorder, "images.Prepare");
+        prepared = s.images.Prepare(s.attached.Get(), f, target.width, target.height, frame->colour_in.uav11.Get(),
+                                    frame->depth.uav11.Get(), frame->motion.uav11.Get(), error, &cfg);
+    }
+    if (!prepared) {
         std::string ignored;
         s.bridge.Abandon(*frame, ignored);
         return s.fail(error);
@@ -679,7 +698,10 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
     // is GPU ordered with the producer fence; never CPU-map shared surfaces.
     const float unwritten[4]{std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::quiet_NaN(),
                              std::numeric_limits<float>::quiet_NaN(), 0};
-    s.bridge.context11()->ClearUnorderedAccessViewFloat(frame->colour_out.uav11.Get(), unwritten);
+    {
+        Impl::PhaseScope scope(s.recorder, "ClearUAV");
+        s.bridge.context11()->ClearUnorderedAccessViewFloat(frame->colour_out.uav11.Get(), unwritten);
+    }
     const bool grid_changed = cfg.foveated != s.previous_settings.foveated ||
         (cfg.foveated && (cfg.central_fraction != s.previous_settings.central_fraction ||
                           cfg.work_fraction != s.previous_settings.work_fraction));
@@ -709,7 +731,11 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
     const bool record_ts = s.timestamp_heap && s.timestamp_readback && frame->index < s.slot_timed.size();
     if (record_ts)
         frame->commands->EndQuery(s.timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, frame->index * 2);
-    const bool evaluated = s.engine.RecordEvaluate(frame->commands, evaluation, error);
+    bool evaluated = false;
+    {
+        Impl::PhaseScope scope(s.recorder, "RecordEvaluate");
+        evaluated = s.engine.RecordEvaluate(frame->commands, evaluation, error);
+    }
     const auto model_error = error;
     if (trace)
         trace->step("timing and output transitions");
@@ -763,11 +789,20 @@ bool Pipeline::FinishAsync() {
     f.temporal_residual = use_post_sr_filter || use_edit_cache;
     f.history_weight = use_post_sr_filter ? cfg.residual_history : 0.0f;
     f.reset_residual = flight.reset || cfg != s.previous_settings;
-    const bool applied =
-        s.images.Composite(s.attached.Get(), f, flight.target.width, flight.target.height,
-                           flight.frame->colour_in.srv11.Get(), flight.frame->colour_out.srv11.Get(), error, &cfg);
+    bool applied = false;
+    {
+        Impl::PhaseScope scope(s.recorder, "images.Composite");
+        applied = s.images.Composite(s.attached.Get(), f, flight.target.width, flight.target.height,
+                                     flight.frame->colour_in.srv11.Get(), flight.frame->colour_out.srv11.Get(), error,
+                                     &cfg);
+    }
     const auto composition_error = error;
-    if (!s.bridge.EndFrame(*flight.frame, error))
+    bool ended = false;
+    {
+        Impl::PhaseScope scope(s.recorder, "bridge.EndFrame");
+        ended = s.bridge.EndFrame(*flight.frame, error);
+    }
+    if (!ended)
         return s.fail(error);
     if (!applied)
         return s.fail(composition_error);

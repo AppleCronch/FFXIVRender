@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <limits>
@@ -99,6 +100,11 @@ struct Recorder::State {
     ComPtr<ID3D12Heap> heap;
     ComPtr<ID3D12Resource> markers;
     std::array<Job, max_slots> jobs;
+    std::atomic<const char *> cpu_phase{nullptr};
+    std::atomic<ULONGLONG> cpu_phase_since{0};
+    std::atomic<std::uint64_t> cpu_phase_seq{0};
+    std::uint64_t cpu_reported_seq = 0;
+    unsigned cpu_reported_tier = 0;
 
     ~State() { release(); }
     void release() {
@@ -273,6 +279,27 @@ void Recorder::Submitted(unsigned slot, std::uint64_t value) {
     job.phase = State::Job::Phase::Submitted;
 }
 
+void Recorder::EnterPhase(const char *name) {
+    if (!state_)
+        return;
+    state_->cpu_phase_since.store(GetTickCount64(), std::memory_order_relaxed);
+    state_->cpu_phase_seq.fetch_add(1, std::memory_order_relaxed);
+    state_->cpu_phase.store(name, std::memory_order_release);
+}
+
+void Recorder::LeavePhase() {
+    if (!state_)
+        return;
+    const char *name = state_->cpu_phase.exchange(nullptr, std::memory_order_acq_rel);
+    if (!name)
+        return;
+    const auto since = state_->cpu_phase_since.load(std::memory_order_relaxed);
+    const auto elapsed = GetTickCount64() - since;
+    if (elapsed >= first_report_ms && state_->log)
+        state_->log("NR crash recorder: CPU phase '" + std::string(name) + "' finished after " +
+                    std::to_string(elapsed) + " ms");
+}
+
 void Recorder::Stop() {
     if (!state_)
         return;
@@ -296,6 +323,22 @@ void Recorder::Watch(std::shared_ptr<State> state) {
         const auto done = s.complete->GetCompletedValue();
         const auto now = GetTickCount64();
         const bool lost = done == removed;
+        if (const char *phase = s.cpu_phase.load(std::memory_order_acquire)) {
+            const auto seq = s.cpu_phase_seq.load(std::memory_order_relaxed);
+            const auto since = s.cpu_phase_since.load(std::memory_order_relaxed);
+            if (seq != s.cpu_reported_seq) {
+                s.cpu_reported_seq = seq;
+                s.cpu_reported_tier = 0;
+            }
+            const auto age = now >= since ? now - since : 0;
+            const unsigned tier = age >= 30000 ? 4 : age >= 10000 ? 3 : age >= 3000 ? 2 : age >= first_report_ms ? 1 : 0;
+            if ((lost || tier > s.cpu_reported_tier) && s.reports < report_limit) {
+                s.cpu_reported_tier = tier;
+                ++s.reports;
+                lines.push_back(std::string(lost ? "GPU lost while in CPU phase '" : "CPU phase '") + phase +
+                                "' blocked for " + std::to_string(age) + " ms; " + s.fences());
+            }
+        }
         unsigned active_jobs = 0;
         for (unsigned i = 0; i < max_slots; ++i)
             if (s.jobs[i].phase == State::Job::Phase::Submitted && (lost || done < s.jobs[i].value))

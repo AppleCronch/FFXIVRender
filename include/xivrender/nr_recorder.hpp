@@ -30,6 +30,11 @@ class Recorder {
     // that is abandoned instead needs no call; the next Begin discards it.
     void End(unsigned slot);
     void Submitted(unsigned slot, std::uint64_t completion_value);
+    // Track synchronous CPU-side pipeline phases (Prepare, RecordEvaluate,
+    // Submit, Composite, etc.) so the watcher thread reports if the render
+    // thread blocks inside the driver before or after GPU submission.
+    void EnterPhase(const char *name);
+    void LeavePhase();
     // Only after every submitted list has retired. Releases the marker memory.
     void Stop();
 
