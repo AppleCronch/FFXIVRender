@@ -600,7 +600,7 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
                     s.busy_since = now;
                 ++s.consecutive_busy;
                 const auto fences = s.bridge.fence_summary();
-                if (now - s.busy_since >= 2000) {
+                if (now - s.busy_since >= 5000) {
                     s.busy_since = 0;
                     s.consecutive_busy = 0;
                     return s.memory_failure("NR waiting for previous evaluation (" + fences + "): " + error);
@@ -627,7 +627,7 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
                 s.busy_since = now;
             ++s.consecutive_busy;
             const auto fences = s.bridge.fence_summary();
-            if (now - s.busy_since >= 2000) {
+            if (now - s.busy_since >= 5000) {
                 s.busy_since = 0;
                 s.consecutive_busy = 0;
                 return s.memory_failure("NR waiting for command retirement (" + fences + "): " + error);

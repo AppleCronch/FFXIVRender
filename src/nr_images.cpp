@@ -6,7 +6,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <mutex>
 #include <sstream>
+#include <tuple>
 
 namespace xivrender::nr {
 namespace {
@@ -387,16 +389,29 @@ struct Images::Impl {
                                                 &selected, &own),
                    "NR context state", error))
             return false;
-        for (const auto &[entry, target] :
-             std::array<std::pair<const char *, ComPtr<ID3D11ComputeShader> *>, 2>{
-                 {{"Prepare", &prepare}, {"Compose", &compose}}}) {
-            ComPtr<ID3DBlob> code, diagnostics;
-            if (!check(D3DCompile(shader, sizeof(shader), "XIVRender NR images", nullptr, nullptr, entry,
-                                  "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &diagnostics),
-                       "NR image shader", error)) {
-                if (diagnostics)
-                    error += ": " + std::string(static_cast<const char *>(diagnostics->GetBufferPointer()));
-                return false;
+        struct CachedBytecode {
+            std::mutex mutex;
+            ComPtr<ID3DBlob> prepare, compose;
+        };
+        static auto &bytecode = *new CachedBytecode;
+        for (const auto &[entry, target, slot] :
+             std::array<std::tuple<const char *, ComPtr<ID3D11ComputeShader> *, ComPtr<ID3DBlob> *>, 2>{
+                 {{"Prepare", &prepare, &bytecode.prepare}, {"Compose", &compose, &bytecode.compose}}}) {
+            ComPtr<ID3DBlob> code;
+            {
+                std::lock_guard lock(bytecode.mutex);
+                if (!*slot) {
+                    ComPtr<ID3DBlob> compiled, diagnostics;
+                    if (!check(D3DCompile(shader, sizeof(shader), "XIVRender NR images", nullptr, nullptr, entry,
+                                          "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &compiled, &diagnostics),
+                               "NR image shader", error)) {
+                        if (diagnostics)
+                            error += ": " + std::string(static_cast<const char *>(diagnostics->GetBufferPointer()));
+                        return false;
+                    }
+                    *slot = std::move(compiled);
+                }
+                code = *slot;
             }
             if (!check(d->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr,
                                               target->ReleaseAndGetAddressOf()),
