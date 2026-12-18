@@ -388,12 +388,12 @@ BeginResult Bridge::WaitForD3D12Idle(unsigned timeout_ms, std::string &error) {
         return BeginResult::Unavailable;
     if (!p.complete.value)
         return BeginResult::Ready;
-    const auto completed12 = p.complete.fence12->GetCompletedValue();
-    if (completed12 == std::numeric_limits<std::uint64_t>::max()) {
+    const auto completed = p.complete.fence12->GetCompletedValue();
+    if (completed == std::numeric_limits<std::uint64_t>::max()) {
         p.fail("Interop fence reports device removal", DXGI_ERROR_DEVICE_REMOVED, error);
         return BeginResult::Unavailable;
     }
-    if (completed12 >= p.complete.value)
+    if (completed >= p.complete.value)
         return BeginResult::Ready;
     if (!timeout_ms)
         return BeginResult::Busy;

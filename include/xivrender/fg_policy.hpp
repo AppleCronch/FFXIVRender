@@ -69,6 +69,102 @@ inline HdrSettings committed_output_settings(HdrSettings requested, DXGI_FORMAT 
 }
 // Manual dMFG fallback uses base-frame time, never the generated Present rate.
 // Changes require a sustained decision and never mutate an in-flight packet.
+inline bool use_native_dynamic_fg(bool dynamic_enabled, bool native_supported,
+                                  unsigned dyn_min, unsigned dyn_max, unsigned backend_max) {
+    return dynamic_enabled && native_supported && backend_max >= 2 && dyn_min < dyn_max;
+}
+
+// Shapes Streamline's dynamicTargetFrameRate so NVIDIA's native fractional
+// DLSSGMode::eDynamic obeys custom [minimum, maximum] multiplier bounds while
+// avoiding per-frame option churn and Reflex/VRR min-clamp oscillation.
+class BoundedFractionalTarget {
+    double average_ms_ = 0;
+    unsigned active_target_ = 0;
+    unsigned base_target_ = 0;
+    unsigned min_factor_ = 2;
+    unsigned max_factor_ = 6;
+    std::uint64_t last_update_ = 0;
+    bool initialized_ = false;
+    bool min_clamped_ = false;
+    bool max_clamped_ = false;
+  public:
+    void reset() {
+        average_ms_ = 0;
+        active_target_ = 0;
+        initialized_ = false;
+        min_clamped_ = max_clamped_ = false;
+    }
+    unsigned update(double ms, unsigned target, unsigned minimum, unsigned maximum,
+                    unsigned backend_max, std::uint64_t now,
+                    double observed_ratio = 0.0, bool ratio_valid = false) {
+        const unsigned ceiling = std::max(2u, backend_max);
+        const unsigned hi = std::clamp(maximum, 2u, ceiling);
+        const unsigned lo = std::clamp(minimum, 2u, hi);
+        const unsigned clamped_target = std::clamp(target, 30u, 1000u);
+        if (!initialized_ || base_target_ != clamped_target ||
+            min_factor_ != lo || max_factor_ != hi || now < last_update_) {
+            base_target_ = clamped_target;
+            min_factor_ = lo;
+            max_factor_ = hi;
+            active_target_ = clamped_target;
+            average_ms_ = (std::isfinite(ms) && ms >= 1.0 && ms <= 250.0) ? ms : 0.0;
+            last_update_ = now;
+            initialized_ = true;
+            min_clamped_ = max_clamped_ = false;
+            return active_target_;
+        }
+        if (!std::isfinite(ms) || ms < 1.0 || ms > 250.0)
+            return active_target_;
+        // Calm 750 ms EMA of real-frame interval so brief jitter does not churn options.
+        average_ms_ += average_ms_ ? (ms - average_ms_) * (1.0 - std::exp(-ms / 750.0)) : ms;
+        const double real_fps = 1000.0 / average_ms_;
+        const bool enforce_min = lo > 2u || (ratio_valid && observed_ratio < 1.92);
+        const bool enforce_max = hi < ceiling;
+        double desired = double(clamped_target);
+        bool want_min = false;
+        bool want_max = false;
+        if (enforce_max) {
+            // Slight 2% margin under hi so fractional cadence stays <= max.
+            const double max_fps = real_fps * (double(hi) - 0.02);
+            if (desired > max_fps) {
+                desired = max_fps;
+                want_max = true;
+            }
+        }
+        if (enforce_min) {
+            const double min_fps = real_fps * double(lo);
+            if (desired < min_fps) {
+                desired = min_fps;
+                want_min = true;
+            }
+        }
+        // Reflex/VRR anti-oscillation: while min-clamped, do not lower the elevated
+        // target while Reflex is pacing real FPS down right at the floor
+        // (observed_ratio near lo). Only release downward once ratio rises above lo
+        // or the max ceiling takes over.
+        if (min_clamped_ && !want_max && desired < double(active_target_) &&
+            ratio_valid && observed_ratio <= double(lo) + 0.15) {
+            return active_target_;
+        }
+        const unsigned rounded = std::clamp(unsigned(std::lround(desired)), 30u, 1000u);
+        const bool entering_or_leaving = (want_min != min_clamped_) || (want_max != max_clamped_);
+        const double delta = std::abs(double(rounded) - double(active_target_));
+        const double deadband = std::max(4.0, double(active_target_) * 0.03);
+        const bool ratio_breach = ratio_valid &&
+                                  ((enforce_max && observed_ratio > double(hi) + 0.12) ||
+                                   (lo > 2u && observed_ratio < double(lo) - 0.12));
+        const unsigned cooldown = ratio_breach ? 300u : 750u;
+        if ((delta >= deadband || (entering_or_leaving && rounded == clamped_target && delta >= 1.0)) &&
+            now - last_update_ >= cooldown) {
+            active_target_ = rounded;
+            last_update_ = now;
+            min_clamped_ = want_min;
+            max_clamped_ = want_max;
+        }
+        return active_target_;
+    }
+};
+
 class DynamicFactor {
     double average_ = 0;
     std::uint64_t changed_ = 0, candidate_since_ = 0;
@@ -76,48 +172,84 @@ class DynamicFactor {
     bool tracking_ = false, probing_ = false;
     std::uint64_t probe_after_ = 0;
     unsigned retry_ms_ = 8000;
-    bool skip_switch_sample_ = false;
+    unsigned skip_switch_samples_ = 0;
     double probe_reference_ = 0, learned_target_ = 0, failed_output_ = 0;
+    bool upshift_verifying_ = false;
+    unsigned upshift_from_ = 2;
+    double upshift_baseline_ = 0;
   public:
     unsigned update(double ms, unsigned target, unsigned maximum, bool enabled, unsigned fixed,
-                    std::uint64_t now, bool fast_downshift = false, unsigned minimum = 2) {
+                    std::uint64_t now, bool fast_downshift = false, unsigned minimum = 2,
+                    bool calm_switching = false) {
         const auto ceiling = std::max(2u, maximum);
         const auto floor = std::clamp(minimum, 2u, ceiling);
         const auto bounded = std::clamp(current_, floor, ceiling);
+        const unsigned base_retry = calm_switching ? 15000u : 8000u;
+        const unsigned initial_probe_delay = calm_switching ? 8000u : 4000u;
+        const unsigned switch_skips = calm_switching ? 3u : (fast_downshift ? 1u : 0u);
         if (!enabled) {
             current_ = std::clamp(fixed, 2u, ceiling);
-            tracking_ = probing_ = false; average_ = 0; candidate_ = 0;
+            tracking_ = probing_ = upshift_verifying_ = false;
+            average_ = 0; candidate_ = 0; skip_switch_samples_ = 0;
             return current_;
         }
         if (!tracking_ || bounded != current_ || target != target_) {
-            retry_ms_ = 8000;
+            retry_ms_ = base_retry;
             failed_output_ = 0;
-            skip_switch_sample_ = false;
+            skip_switch_samples_ = 0;
+            upshift_verifying_ = false;
             current_ = bounded; target_ = target; changed_ = now;
-            average_ = 0; candidate_ = 0; tracking_ = true; probing_ = false; learned_target_ = 0; probe_after_ = now + 4000;
+            average_ = 0; candidate_ = 0; tracking_ = true; probing_ = false; learned_target_ = 0;
+            probe_after_ = now + initial_probe_delay;
         }
-        // The first source interval after changing Intel's count contains
-        // reconfiguration time. It cannot predict throughput at the new factor.
-        if (skip_switch_sample_) {
-            skip_switch_sample_ = false;
+        // Source intervals right after changing factor contain reconfiguration /
+        // swapchain-drain time and cannot predict steady-state throughput.
+        if (skip_switch_samples_) {
+            --skip_switch_samples_;
             return current_;
         }
         if (!std::isfinite(ms) || ms < 1 || ms > 250 || !target || now < changed_) {
             average_ = 0; candidate_ = 0; changed_ = now;
             if (probing_) current_ = std::min(ceiling, current_ + 1);
-            probing_ = false; learned_target_ = 0; probe_after_ = now + 4000;
+            probing_ = false; upshift_verifying_ = false; learned_target_ = 0;
+            probe_after_ = now + initial_probe_delay;
             return current_;
         }
-        // Port the locally tested OptiScaler policy: elapsed-time smoothing,
-        // asymmetric headroom and dwell, one step at a time, 3s between changes.
-        average_ += average_ ? (ms - average_) * (1.0 - std::exp(-ms / 500.0)) : ms;
+        // Elapsed-time smoothing, asymmetric headroom and dwell, plus cap-aware
+        // downshift probing. calm_switching (used for DLSS-G / FSR-FG) widens
+        // hysteresis and slows probing to avoid factor-change microstuttering.
+        const double smooth_ms = calm_switching ? 1000.0 : 500.0;
+        average_ += average_ ? (ms - average_) * (1.0 - std::exp(-ms / smooth_ms)) : ms;
         const auto fps = 1000.0 / average_;
         const double output = fps * current_;
-        // A driver, the game, XeLL or VRR can pace the real frames. Try a lower
-        // factor against the throughput we actually delivered, including when an
-        // external limit is below the requested target.
+        // If an upshift yielded no meaningful displayed-FPS gain (e.g. Reflex/VRR
+        // or display cap is below target), learn that ceiling and return to the
+        // lower factor once instead of oscillating between them.
+        if (upshift_verifying_) {
+            const unsigned verify_ms = calm_switching ? 2000u : 1000u;
+            if (now - changed_ >= verify_ms) {
+                upshift_verifying_ = false;
+                if (upshift_from_ >= floor && upshift_from_ < current_ &&
+                    upshift_baseline_ > 0 && output <= upshift_baseline_ * 1.04) {
+                    learned_target_ = std::min<double>(std::max(output, upshift_baseline_), target);
+                    current_ = upshift_from_;
+                    changed_ = now;
+                    candidate_ = 0;
+                    average_ = 0;
+                    skip_switch_samples_ = switch_skips;
+                    failed_output_ = 0;
+                    probe_after_ = now + retry_ms_;
+                    retry_ms_ = std::min(120000u, retry_ms_ * 2);
+                    return current_;
+                }
+            }
+        }
+        // A driver, the game, Reflex, XeLL or VRR can pace the real frames. Try a
+        // lower factor against the throughput we actually delivered, including
+        // when an external limit is below the requested target.
         if (probing_) {
-            if (now - changed_ < 500) return current_;
+            const unsigned probe_window = calm_switching ? 1000u : 500u;
+            if (now - changed_ < probe_window) return current_;
             probing_ = false;
             if (output < std::min<double>(probe_reference_, target) * .96) {
                 current_ = std::min(ceiling, current_ + 1);
@@ -125,60 +257,78 @@ class DynamicFactor {
                 failed_output_ = probe_reference_;
                 probe_after_ = now + retry_ms_;
                 retry_ms_ = std::min(120000u, retry_ms_ * 2);
-                skip_switch_sample_ = true;
+                skip_switch_samples_ = switch_skips;
                 candidate_ = 0;
                 average_ = 0;
                 return current_;
             }
             learned_target_ = std::min<double>(probe_reference_, target);
             failed_output_ = 0;
-            retry_ms_ = 8000;
+            retry_ms_ = base_retry;
         }
         if (failed_output_ && now - changed_ >= 2000 &&
             std::abs(output - failed_output_) > failed_output_ * .20) {
             failed_output_ = 0;
-            retry_ms_ = 8000;
-            probe_after_ = std::min(probe_after_, now + 2000);
+            retry_ms_ = base_retry;
+            probe_after_ = std::min(probe_after_, now + (calm_switching ? 4000u : 2000u));
         }
-        if (fast_downshift && current_ > floor && now >= probe_after_ && now - changed_ >= 4000 &&
+        if (fast_downshift && current_ > floor && now >= probe_after_ &&
+            now - changed_ >= initial_probe_delay &&
             (current_ == ceiling || output >= (learned_target_ ? learned_target_ : target) * .93)) {
             probe_reference_ = output;
             --current_;
-            skip_switch_sample_ = true;
+            skip_switch_samples_ = switch_skips;
             changed_ = now;
             candidate_ = 0;
             average_ = 0;
             probing_ = true;
+            upshift_verifying_ = false;
             return current_;
         }
         // A higher rate can signal that a background or driver cap was lifted.
         // Resume seeking the configured target, even when 2X currently falls short.
         if (learned_target_ && output > learned_target_ * 1.08) learned_target_ = 0;
         const double delivery_target = learned_target_ ? learned_target_ : target;
+        const double upshift_ratio = learned_target_ ? .88 : .93;
         unsigned wanted = current_;
-        if (current_ < ceiling && output < delivery_target * .93) {
+        if (current_ < ceiling && output < delivery_target * upshift_ratio) {
             ++wanted;
             if (fast_downshift) {
-                while (wanted < ceiling && fps * wanted < delivery_target * .93) ++wanted;
+                while (wanted < ceiling && fps * wanted < delivery_target * upshift_ratio) ++wanted;
             }
         }
         else {
-            const double headroom = fast_downshift ? 1.05 : 1.10;
+            const double headroom = calm_switching ? 1.12 : (fast_downshift ? 1.05 : 1.10);
             while (wanted > floor && fps * (wanted - 1) > target * headroom) {
                 --wanted;
-                if (!fast_downshift) break;
+                if (!fast_downshift || calm_switching) break;
             }
         }
         if (wanted == current_) { candidate_ = 0; return current_; }
         if (candidate_ != wanted) { candidate_ = wanted; candidate_since_ = now; return current_; }
-        const bool quick = fast_downshift && wanted < current_;
-        const auto dwell = wanted > current_ ? 1000u : quick ? 350u : 2000u;
-        if (now - changed_ >= (quick ? 500u : 3000u) && now - candidate_since_ >= dwell) {
+        const bool quick = fast_downshift && !calm_switching && wanted < current_;
+        const auto dwell = calm_switching ? (wanted > current_ ? 2000u : 2500u)
+                                          : (wanted > current_ ? 1000u : quick ? 350u : 2000u);
+        const auto cooldown = calm_switching ? 5000u : (quick ? 500u : 3000u);
+        if (now - changed_ >= cooldown && now - candidate_since_ >= dwell) {
+            const bool upshifting = wanted > current_;
+            const unsigned prior = current_;
+            const bool recent_change = now - changed_ < 30000u;
             current_ = wanted; changed_ = now; candidate_ = 0; average_ = 0;
-            skip_switch_sample_ = fast_downshift;
+            skip_switch_samples_ = switch_skips;
             failed_output_ = 0;
-            retry_ms_ = 8000;
-            probe_after_ = now + 4000;
+            if (upshifting) {
+                upshift_verifying_ = true;
+                upshift_from_ = prior;
+                upshift_baseline_ = output;
+            } else {
+                upshift_verifying_ = false;
+            }
+            if (calm_switching && recent_change)
+                retry_ms_ = std::min(120000u, retry_ms_ * 2);
+            else
+                retry_ms_ = base_retry;
+            probe_after_ = now + (calm_switching && recent_change ? retry_ms_ : initial_probe_delay);
         }
         return current_;
     }

@@ -359,7 +359,7 @@ bool nr_controls(NeuralRenderingSettings &s) {
                 changed |= nr_profile(s.profile);
             else {
                 auto &pass = s.later_passes[i - 1];
-                if (ImGui::Checkbox("Inherit pass 1 (local tone = 0)", &pass.inherit)) {
+                if (ImGui::Checkbox("Inherit pass 1", &pass.inherit)) {
                     if (!pass.inherit) {
                         pass.profile = s.profile;
                         pass.profile.tone = 0;
@@ -521,7 +521,7 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
         ImGui::TextUnformatted("XIVRender");
         ImGui::PopFont();
         ImGui::SameLine();
-        ImGui::TextDisabled("v0.4.82");
+        ImGui::TextDisabled("v0.4.91");
 
         // Right-aligned layout switch + UI Scale, measured from the real font so nothing is cut off.
         // If they don't fit beside the title they move to their own line; if the window is too
@@ -569,7 +569,10 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
         } else if (settings.fg.enabled && settings.fg.backend != FrameGeneration::Off) {
             if (fg_state.available && fg_state.rate_measured) {
                 char buf[32]{};
-                std::snprintf(buf, sizeof(buf), "%uX (%.0f FPS)", fg_state.factor, fg_state.displayed_fps);
+                if (fg_state.native_dynamic && fg_state.observed_ratio >= 1.0)
+                    std::snprintf(buf, sizeof(buf), "%.1fX (%.0f FPS)", double(fg_state.observed_ratio), fg_state.displayed_fps);
+                else
+                    std::snprintf(buf, sizeof(buf), "%uX (%.0f FPS)", fg_state.factor, fg_state.displayed_fps);
                 fg_pill = buf;
                 fg_col = Palette::StatusOk;
             } else if (fg_state.available) {
@@ -636,12 +639,19 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
             fg_state.available && fg_state.rate_measured && fg_state.displayed_fps > 0.0;
         if (live_real_fps > 0.0 || fg_fps_active) {
             char fbuf[64]{};
-            if (fg_fps_active && live_real_fps > 0.0)
-                std::snprintf(fbuf, sizeof(fbuf), "Real %.0f | FG %.0f (%uX)",
-                              live_real_fps, double(fg_state.displayed_fps), fg_state.factor);
-            else if (fg_fps_active)
-                std::snprintf(fbuf, sizeof(fbuf), "FG %.0f (%uX)", double(fg_state.displayed_fps), fg_state.factor);
-            else
+            if (fg_fps_active && live_real_fps > 0.0) {
+                if (fg_state.native_dynamic && fg_state.observed_ratio >= 1.0)
+                    std::snprintf(fbuf, sizeof(fbuf), "Real %.0f | FG %.0f (%.1fX)",
+                                  live_real_fps, double(fg_state.displayed_fps), double(fg_state.observed_ratio));
+                else
+                    std::snprintf(fbuf, sizeof(fbuf), "Real %.0f | FG %.0f (%uX)",
+                                  live_real_fps, double(fg_state.displayed_fps), fg_state.factor);
+            } else if (fg_fps_active) {
+                if (fg_state.native_dynamic && fg_state.observed_ratio >= 1.0)
+                    std::snprintf(fbuf, sizeof(fbuf), "FG %.0f (%.1fX)", double(fg_state.displayed_fps), double(fg_state.observed_ratio));
+                else
+                    std::snprintf(fbuf, sizeof(fbuf), "FG %.0f (%uX)", double(fg_state.displayed_fps), fg_state.factor);
+            } else
                 std::snprintf(fbuf, sizeof(fbuf), "Real %.0f", live_real_fps);
             draw_status_pill_wrapped("FPS", fbuf, Palette::StatusOk, scale, inner_w, pill_row_x);
         }
@@ -866,6 +876,13 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
 
                 changed |= ImGui::Checkbox("Automatic texture detail", &settings.dlss.automatic_mip_bias);
                 tooltip("Updates texture mip bias when the actual render resolution changes.");
+                ImGui::BeginDisabled(settings.dlss.quality == DlssQuality::Game);
+                changed |= ImGui::Checkbox("Reduce WorldToScreen / plugin wiggle (native jitter)",
+                                           &settings.dlss.native_jitter);
+                tooltip("Uses FFXIV's native raster jitter amplitude instead of boosting to full +/-0.5 px in fixed "
+                        "DLSS quality modes. Stops Dalamud WorldToScreen overlays (such as Avarice) and nameplates "
+                        "from shaking, at a slight cost to sub-pixel DLSS AA sharpness.");
+                ImGui::EndDisabled();
                 ImGui::EndDisabled();
                 ImGui::EndDisabled();
             });
@@ -1006,19 +1023,30 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                             settings.fg.dynamic_max_factor = settings.fg.dynamic_min_factor;
                         changed = true;
                     }
-                    tooltip("Lowest multiplier Dynamic FG may use (default 2X).");
+                    tooltip("Lowest multiplier Dynamic FG may use (default 2X). Enforced for both fractional DLSS-G and integer-stepped FG.");
                     if (ImGui::SliderInt("Dynamic max factor", &dyn_max, 2, fg_limit, "%dX")) {
                         settings.fg.dynamic_max_factor = unsigned(dyn_max);
                         if (settings.fg.dynamic_min_factor > settings.fg.dynamic_max_factor)
                             settings.fg.dynamic_min_factor = settings.fg.dynamic_max_factor;
                         changed = true;
                     }
-                    tooltip("Highest multiplier Dynamic FG may use (default 6X).");
+                    tooltip("Highest multiplier Dynamic FG may use (default max). Enforced for both fractional DLSS-G and integer-stepped FG.");
                     ImGui::EndDisabled();
-                    ImGui::TextDisabled("Multiplier control: %s%s", settings.fg.dynamic ? "Automatic" : "Manual",
-                                        (fg_state.available && fg_state.provider == settings.fg.backend)
-                                            ? ("  |  Active: " + std::to_string(fg_state.factor) + "X").c_str()
-                                            : "");
+                    std::string active_txt;
+                    if (fg_state.available && fg_state.provider == settings.fg.backend) {
+                        if (fg_state.native_dynamic && fg_state.rate_measured && fg_state.observed_ratio >= 1.0) {
+                            char rbuf[32]{};
+                            std::snprintf(rbuf, sizeof(rbuf), "  |  Active: %.1fX", double(fg_state.observed_ratio));
+                            active_txt = rbuf;
+                        } else {
+                            active_txt = "  |  Active: " + std::to_string(fg_state.factor) + "X";
+                        }
+                    }
+                    ImGui::TextDisabled("Multiplier control: %s%s",
+                                        settings.fg.dynamic
+                                            ? (fg_state.native_dynamic ? "Automatic (NVIDIA fractional)" : "Automatic")
+                                            : "Manual",
+                                        active_txt.c_str());
                 }
 
                 ImGui::Separator();
@@ -1123,7 +1151,12 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
                         "50-75%.");
                 changed |= ImGui::Checkbox("Post-SR temporal residual filter", &settings.nr.post_sr_temporal_filter);
                 tooltip("Off (recommended) applies Post-SR NR directly without double-accumulating over the model's "
-                        "own temporal history. Enable to blend Post-SR edits with Temporal residual history.");
+                        "own temporal history. Enable for multi-scale temporal stabilization of broad lighting and "
+                        "fine detail.");
+                changed |= ImGui::Checkbox("Keep faces (twin-pass face protection)", &settings.nr.keep_faces);
+                tooltip("Runs a twin Pass 1 with character masking to recover NVIDIA's face mask, preserving scene "
+                        "lighting on faces while stripping high-frequency face noise across all passes. Adds one "
+                        "extra Pass 1 GPU evaluation.");
                 changed |= nr_slider("Temporal residual history", settings.nr.residual_history, 0, .95f);
                 tooltip("Stabilizes PreSR residual edits (and Post-SR when the filter above is enabled) using motion, "
                         "depth and clean-scene history.");
@@ -1510,7 +1543,7 @@ void draw_overlay_classic(reshade::api::effect_runtime *runtime) {
 
         ImGui::SameLine();
         if (ImGui::Button("Copy rendering status")) {
-            std::string details = std::string("XIVRender 0.4.82\n") +
+            std::string details = std::string("XIVRender 0.4.91\n") +
                 rendering_status::summary(status, nr_status, settings.nr.enabled, fg_state.message,
                                           GetTickCount64()) +
                 "\nRuntime policy: " + local_dlss::status() + "\nHDR: " + hdr::status() +

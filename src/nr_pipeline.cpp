@@ -20,7 +20,7 @@ struct Key {
     ID3D11Device *device = nullptr;
     unsigned passes = 1;
     std::array<unsigned, 8> styles{}, presets{};
-    bool linear_hdr = false, hdr_input = false, color_jittered = false;
+    bool linear_hdr = false, hdr_input = false, color_jittered = false, keep_faces = false;
     bool operator==(const Key &) const = default;
 };
 unsigned model_extent(unsigned output, float scale) {
@@ -74,9 +74,10 @@ std::uint64_t required_memory(const Key &key, const SourceFrame &f) {
     // estimate. This is admission control, not a claim of model memory size.
     constexpr std::uint64_t mib = 1024ull * 1024;
     const auto pixels = std::uint64_t(key.width) * key.height;
+    const unsigned total_features = key.passes + (key.keep_faces ? 1u : 0u);
     const auto storage =
-        pixels * (key.passes > 1 ? 32 : 24) + std::uint64_t(f.output_width) * f.output_height * 8;
-    return storage + pixels * 128 * key.passes + 768 * mib;
+        pixels * (total_features > 1 ? 32 : 24) + std::uint64_t(f.output_width) * f.output_height * 8;
+    return storage + pixels * 128 * total_features + 768 * mib;
 }
 } // namespace
 struct Pipeline::Impl {
@@ -91,13 +92,14 @@ struct Pipeline::Impl {
     Key running, pending;
     ComPtr<ID3D12Fence> pending_completion;
     std::uint64_t pending_completion_value = 0;
-    ULONGLONG pending_since = 0, budget_checked = 0, retry_at = 0, budget_needed = 0, busy_since = 0;
-    unsigned consecutive_busy = 0;
+    ULONGLONG pending_since = 0, budget_checked = 0, retry_at = 0, budget_needed = 0, d3d12_stall_since = 0;
     bool was_enabled = false, was_paused = false, reset_next = true, failed = false, recreate = false;
     const void *previous_sr = nullptr;
     unsigned previous_guide_width = 0, previous_guide_height = 0;
     std::uint64_t previous_frame = 0;
     bool frame_seen = false;
+    float previous_jitter_x = 0, previous_jitter_y = 0;
+    bool have_previous_jitter = false;
     float previous_feedback = 1;
     NeuralRenderingSettings previous_settings;
 
@@ -213,8 +215,7 @@ struct Pipeline::Impl {
         memory_retry = false;
         retry_at = 0;
         retry_delay = 1;
-        busy_since = 0;
-        consecutive_busy = 0;
+        d3d12_stall_since = 0;
         status.failure_category = FailureCategory::None;
         status.failure_remediation.clear();
         status.retry_attempts = 0;
@@ -296,10 +297,10 @@ struct Pipeline::Impl {
         status.active_runtime.clear();
         status.width = status.height = status.passes = 0;
         reset_next = true;
+        d3d12_stall_since = 0;
         previous_sr = nullptr;
         frame_seen = false;
-        busy_since = 0;
-        consecutive_busy = 0;
+        have_previous_jitter = false;
         return true;
     }
     struct PhaseScope {
@@ -448,11 +449,16 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
         report.message = "NR is waiting for the native game device";
         return false;
     }
-    if (input.motion_jittered) {
-        s.reset_next = true;
-        ++report.skipped;
-        report.message = "NR is waiting for supported native motion guides";
-        return false;
+    // Future-proof jittered MV support (NGX guide 3.6/3.7 & GITC-Uplift):
+    // jittered current->previous MVs carry (prev_jitter - cur_jitter); add
+    // (cur_jitter - prev_jitter) / guide_size to unjitter them.
+    if (input.motion_jittered && !f.color_jittered && f.guide_width && f.guide_height) {
+        if (s.have_previous_jitter && s.frame_seen && input.frame_id == s.previous_frame + 1 &&
+            input.sr_feature == s.previous_sr && !input.reset &&
+            std::isfinite(f.jitter_x) && std::isfinite(f.jitter_y)) {
+            f.motion_jitter_uv_x += (f.jitter_x - s.previous_jitter_x) / float(f.guide_width);
+            f.motion_jitter_uv_y += (f.jitter_y - s.previous_jitter_y) / float(f.guide_height);
+        }
     }
     if (!runtime_id(cfg.runtime_id) || !std::isfinite(cfg.model_scale) || !f.output_width ||
         !f.output_height || f.output_width > 16384 || f.output_height > 16384 || !f.guide_width ||
@@ -473,6 +479,7 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
     target.linear_hdr = input.hdr;
     target.color_jittered = f.color_jittered;
     target.hdr_input = cfg.hdr_input;
+    target.keep_faces = cfg.keep_faces;
     target.passes = std::clamp(cfg.passes, 1u, 8u);
     std::array<NrPassProfile, 8> profiles{};
     bool tuning_changed = false;
@@ -500,7 +507,7 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
         engine_state.phase == EnginePhase::Ready && GetTickCount64() - s.pending_since < 200 &&
         target.device == s.running.device && target.runtime == s.running.runtime &&
         target.linear_hdr == s.running.linear_hdr && target.hdr_input == s.running.hdr_input &&
-        target.color_jittered == s.running.color_jittered;
+        target.color_jittered == s.running.color_jittered && target.keep_faces == s.running.keep_faces;
     if (keep_current_grid)
         target = s.running;
     if (s.recreate || !(target == s.running) || engine_state.phase == EnginePhase::Closed ||
@@ -563,6 +570,7 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
                              s.root / L"XIVRender/cache/nr", target.width, target.height};
         options.passes = target.passes;
         options.profiles = profiles;
+        options.keep_faces = target.keep_faces;
         if (!s.engine.Open(s.bridge.device12(), options, error))
             return s.fail(error);
         if (!s.engine.ValidateCompletionFence(s.bridge.completion_fence(), error))
@@ -586,24 +594,27 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
         report.message = "NR model initialization is completing on the GPU";
         return false;
     }
-    // Serialize stateful NVSDK_NGX_D3D12_EvaluateFeature calls on the same
-    // feature handle: never record frame N+1 on CPU while frame N is still
-    // executing on queue12, while keeping multi-slot D3D11 retirement intact.
+    // Serialize NVSDK_NGX_D3D12_EvaluateFeature against previous D3D12 completion.
+    // With 2-3 bridge slots, TryBegin only checks whether the reused slot retired,
+    // which otherwise lets frame N+1 evaluate the same stateful nvngx_dlssnr.dll
+    // handle while frame N is still executing on queue12 (nvlddmkm 153).
+    // Use a 200 ms per-frame wait so <50 FPS / multi-pass / Keep Faces scenes do
+    // not alternate NR-on and raw frames, while bounding hangs to kStallTeardownMs.
+    constexpr unsigned kFrameWaitMs = 200;
+    constexpr ULONGLONG kStallTeardownMs = 5000;
     if (s.engine.Status().phase == EnginePhase::Ready) {
         auto idle = s.bridge.WaitForD3D12Idle(0, error);
         if (idle == interop::BeginResult::Busy) {
             ++report.paced;
-            idle = s.bridge.WaitForD3D12Idle(20, error);
+            idle = s.bridge.WaitForD3D12Idle(kFrameWaitMs, error);
             if (idle == interop::BeginResult::Busy) {
                 const auto now = GetTickCount64();
-                if (!s.busy_since)
-                    s.busy_since = now;
-                ++s.consecutive_busy;
+                if (!s.d3d12_stall_since)
+                    s.d3d12_stall_since = now;
                 const auto fences = s.bridge.fence_summary();
-                if (now - s.busy_since >= 5000) {
-                    s.busy_since = 0;
-                    s.consecutive_busy = 0;
-                    return s.memory_failure("NR waiting for previous evaluation (" + fences + "): " + error);
+                if (now - s.d3d12_stall_since >= kStallTeardownMs) {
+                    s.d3d12_stall_since = 0;
+                    return s.memory_failure("NR D3D12 evaluation stalled (" + fences + "): " + error);
                 }
                 ++report.skipped;
                 report.message = "NR pacing: previous NR evaluation still in flight (" + fences + ")";
@@ -617,19 +628,14 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
     auto begin = s.bridge.TryBegin(frame, error);
     if (begin == interop::BeginResult::Busy) {
         ++report.paced;
-        // Keep the wait short so we don't starve Present/FG on d3d11_work::Guard.
-        // If GPU retirement takes longer than ~1 frame, skip NR for this frame
-        // rather than triggering a full D3D12 teardown on a transient stutter.
-        begin = s.bridge.Begin(frame, 20, error);
+        begin = s.bridge.Begin(frame, kFrameWaitMs, error);
         if (begin == interop::BeginResult::Busy) {
             const auto now = GetTickCount64();
-            if (!s.busy_since)
-                s.busy_since = now;
-            ++s.consecutive_busy;
+            if (!s.d3d12_stall_since)
+                s.d3d12_stall_since = now;
             const auto fences = s.bridge.fence_summary();
-            if (now - s.busy_since >= 5000) {
-                s.busy_since = 0;
-                s.consecutive_busy = 0;
+            if (now - s.d3d12_stall_since >= kStallTeardownMs) {
+                s.d3d12_stall_since = 0;
                 return s.memory_failure("NR waiting for command retirement (" + fences + "): " + error);
             }
             ++report.skipped;
@@ -639,8 +645,7 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
     }
     if (begin != interop::BeginResult::Ready || !frame)
         return s.fail(error);
-    s.busy_since = 0;
-    s.consecutive_busy = 0;
+    s.d3d12_stall_since = 0;
     s.harvest_timestamp(frame->index, cfg.edit_cadence);
     if (s.engine.Status().phase == EnginePhase::Open) {
         if (auto *trace = s.recorder.Begin(frame->index, frame->commands))
@@ -721,8 +726,8 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
                           frame->colour_out.texture12.Get(),
                           reset,
                           f.depth_inverted,
-                          float(target.width),
-                          float(target.height),
+                          1.0f,
+                          1.0f,
                           cfg.feedback};
     evaluation.trace = trace;
     evaluation.live_profiles = keep_current_grid ? nullptr : &profiles;
@@ -814,6 +819,9 @@ bool Pipeline::FinishAsync() {
     s.previous_guide_height = f.guide_height;
     s.previous_frame = flight.input.frame_id;
     s.frame_seen = true;
+    s.previous_jitter_x = f.jitter_x;
+    s.previous_jitter_y = f.jitter_y;
+    s.have_previous_jitter = std::isfinite(f.jitter_x) && std::isfinite(f.jitter_y);
     s.cadence_remaining = use_edit_cache ? (cfg.edit_cadence - 1) : 0;
     s.note_cpu_ms(s.pending_cpu_ms + Impl::qpc_elapsed_ms(cpu_start));
     s.pending_cpu_ms = 0.0f;
@@ -875,6 +883,7 @@ bool Pipeline::Shutdown(unsigned timeout_ms, std::string &error) {
     const auto deadline = GetTickCount64() + timeout_ms;
     do {
         if (impl_->retire(error)) {
+            impl_->images.Shutdown();
             impl_->attached.Reset();
             return true;
         }
