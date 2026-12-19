@@ -585,7 +585,7 @@ class Output final : public IDXGISwapChain4 {
             return DXGI_ERROR_INVALID_CALL;
         if (generator) {
             std::string error;
-            if (!generator->drain(1000, error)) {
+            if (!generator->drain(10000, error)) {
                 fg::report(error);
                 return DXGI_ERROR_WAS_STILL_DRAWING;
             }
@@ -716,7 +716,7 @@ class Output final : public IDXGISwapChain4 {
         }
         if (generator) {
             std::string error;
-            if (!generator->drain(1000, error)) {
+            if (!generator->drain(10000, error)) {
                 fg::report(error);
                 return DXGI_ERROR_WAS_STILL_DRAWING;
             }
