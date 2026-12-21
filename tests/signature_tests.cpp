@@ -129,12 +129,16 @@ int main(int argc, char **argv) {
                   << " dispatcher=" << a.resize_dispatch << " getter=" << a.jitter_getter
                   << " packetReturn=" << a.jitter_packet_return << " Halton=" << a.halton_generator
                   << " camera=" << a.camera_update << " cameraReturn=" << a.halton_camera_return
-                  << " preview=" << a.preview_accessor << std::dec << '\n';
-        assert(report.supported && !report.layout.empty());
+                  << " preview=" << a.preview_accessor << " nativeSizes=" << a.renderer_native_sizes
+                  << " tick=" << a.simulation_tick << " frameworkGlobal=" << a.framework_global
+                  << " gameMain=" << a.game_main << " loadState=" << a.game_main_load_state << std::dec
+                  << '\n';
+        assert(report.supported && !report.layout.empty() && a.renderer_native_sizes && a.simulation_tick &&
+               a.framework_global);
         std::cout << "layout=" << report.layout << std::hex << " mode=" << a.settings_mode
                   << " gate=" << a.settings_scale_gate << " selector=" << a.settings_selector
                   << " jitter_scale=" << a.settings_jitter_scale << " jitter_amount=" << a.settings_jitter_amount
-                  << " renderer_native=" << a.renderer_native_size << " game_main_load=" << a.game_main_load_state
+                  << " renderer_native=" << a.renderer_native_sizes << " game_main_load=" << a.game_main_load_state
                   << std::dec << '\n';
         // A duplicate otherwise-valid selector must not choose the first match.
         const auto raw = parse_pe(bytes);

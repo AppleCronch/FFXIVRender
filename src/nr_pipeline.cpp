@@ -597,8 +597,8 @@ bool Pipeline::BeginAsync(const FrameInput &input, const NeuralRenderingSettings
     // Serialize NVSDK_NGX_D3D12_EvaluateFeature against previous D3D12 completion.
     // With 2-3 bridge slots, TryBegin only checks whether the reused slot retired,
     // which otherwise lets frame N+1 evaluate the same stateful nvngx_dlssnr.dll
-    // handle while frame N is still executing on queue12 (nvlddmkm 153).
-    // Use a 200 ms per-frame wait so <50 FPS / multi-pass / Keep Faces scenes do
+    // handle while frame N is still executing on queue12 (nvlddmkm 153 / 1100000f).
+    // Wait up to 200 ms per frame so <50 FPS / multi-pass / Keep Faces scenes do
     // not alternate NR-on and raw frames, while bounding hangs to kStallTeardownMs.
     constexpr unsigned kFrameWaitMs = 200;
     constexpr ULONGLONG kStallTeardownMs = 5000;

@@ -122,7 +122,7 @@ struct Fixture {
         s.addresses.settings_jitter_scale = 0x4c;
         s.addresses.settings_jitter_amount = 0x78;
         s.addresses.settings_size = 0x7c;
-        s.addresses.renderer_native_size = 0x700;
+        s.addresses.renderer_native_sizes = 0x700;
         s.addresses.game_main_load_state = 0x4100;
         s.dispatcher = dispatch;
         s.handled = s.attempted = s.attempts = 0;
@@ -161,6 +161,7 @@ struct Fixture {
         const auto offset = reinterpret_cast<std::uintptr_t>(game_main.data()) - state().base;
         assert(offset && offset <= UINT32_MAX);
         state().addresses.game_main = static_cast<std::uint32_t>(offset);
+        state().addresses.game_main_load_state = 0x4100;
         config[0x45] = 0;
     }
     void tick() {
